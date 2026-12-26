@@ -26,6 +26,10 @@ class RecipeBookPanel extends HTMLElement {
     this._savingNote = false;
     this._submitting = false;
     this._highQuality = false;
+    this._draftTitle = "";
+    this._draftCategory = "Ciasta i desery";
+    this._draftNote = "";
+    this._newCategory = "";
     this._submitError = "";
     this._selectedFiles = [];
     this._coverIndex = 0;
@@ -207,9 +211,12 @@ class RecipeBookPanel extends HTMLElement {
     if (this._submitting) return;
 
     const root = this.shadowRoot;
-    const title = root.querySelector("#recipe-title")?.value.trim() || "";
-    const category = root.querySelector("#recipe-category")?.value || "Inne";
-    const note = root.querySelector("#recipe-note")?.value.trim() || "";
+    const title = (root.querySelector("#recipe-title")?.value ?? this._draftTitle).trim();
+    const category = (root.querySelector("#recipe-category")?.value ?? this._draftCategory) || "Inne";
+    const note = (root.querySelector("#recipe-note")?.value ?? this._draftNote).trim();
+    this._draftTitle = title;
+    this._draftCategory = category;
+    this._draftNote = note;
 
     if (!title) {
       this._submitError = "Wpisz nazwę przepisu.";
@@ -284,6 +291,67 @@ class RecipeBookPanel extends HTMLElement {
       this._recipes = this._recipes.map((r) =>
         r.id === data.recipe.id ? data.recipe : r
       );
+      this._render();
+    }
+  }
+
+  async _addCustomCategory() {
+    const input = this.shadowRoot?.querySelector("#new-category-input");
+    const name = (input?.value ?? this._newCategory).trim();
+    if (!name) return;
+
+    try {
+      const resp = await fetch("/api/recipe_book/recipes/categories", {
+        method: "PATCH",
+        headers: {
+          ...this._authHeaders(),
+          "Content-Type": "application/json",
+        },
+        credentials: "same-origin",
+        body: JSON.stringify({ category: name }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (Array.isArray(data.categories)) {
+          this._categories = data.categories;
+        }
+      } else if (!this._categories.includes(name)) {
+        this._categories = [...this._categories, name];
+      }
+    } catch (_) {
+      if (!this._categories.includes(name)) {
+        this._categories = [...this._categories, name];
+      }
+    }
+
+    this._draftCategory = name;
+    this._newCategory = "";
+    this._render();
+  }
+
+  async _downloadCurrentImage(recipe, imageUrl, index) {
+    if (!imageUrl) return;
+    const safeTitle = String(recipe?.title || "przepis")
+      .toLowerCase()
+      .replace(/[^a-z0-9ąćęłńóśźż_-]+/gi, "_")
+      .replace(/^_+|_+$/g, "") || "przepis";
+    const extMatch = imageUrl.match(/\.(jpg|jpeg|png|webp|heic)(?:\?|$)/i);
+    const ext = extMatch ? extMatch[1].toLowerCase() : "jpg";
+    const filename = `${safeTitle}_${index + 1}.${ext}`;
+
+    try {
+      const resp = await fetch(imageUrl, { credentials: "same-origin" });
+      const blob = await resp.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch (err) {
+      this._error = `Nie udało się pobrać zdjęcia: ${err.message || err}`;
       this._render();
     }
   }
@@ -579,7 +647,7 @@ class RecipeBookPanel extends HTMLElement {
             ${this._submitError ? `<div class="error">${this._escapeHtml(this._submitError)}</div>` : ""}
             <div class="field">
               <label for="recipe-title">Nazwa przepisu</label>
-              <input id="recipe-title" type="text" required maxlength="160" placeholder="np. Sernik babci" />
+              <input id="recipe-title" type="text" required maxlength="160" placeholder="np. Sernik babci" value="${this._escapeHtml(this._draftTitle)}" />
             </div>
             <div class="field">
               <label for="recipe-category">Kategoria</label>
@@ -650,6 +718,7 @@ class RecipeBookPanel extends HTMLElement {
                 <button type="button" class="btn btn-sm btn-secondary" id="zoom-out">-</button>
                 <button type="button" class="btn btn-sm btn-secondary" id="zoom-reset">Reset</button>
                 <button type="button" class="btn btn-sm btn-secondary" id="zoom-in">+</button>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-download-photo">Pobierz</button>
               </div>
             </div>
 
@@ -716,6 +785,21 @@ class RecipeBookPanel extends HTMLElement {
 
     root.querySelector("#recipe-hq")?.addEventListener("change", (e) => {
       this._highQuality = Boolean(e.target.checked);
+    });
+    root.querySelector("#recipe-title")?.addEventListener("input", (e) => {
+      this._draftTitle = e.target.value;
+    });
+    root.querySelector("#recipe-category")?.addEventListener("change", (e) => {
+      this._draftCategory = e.target.value;
+    });
+    root.querySelector("#recipe-note")?.addEventListener("input", (e) => {
+      this._draftNote = e.target.value;
+    });
+    root.querySelector("#new-category-input")?.addEventListener("input", (e) => {
+      this._newCategory = e.target.value;
+    });
+    root.querySelector("#btn-add-category")?.addEventListener("click", () => {
+      this._addCustomCategory();
     });
     root.querySelector("#add-form")?.addEventListener("submit", (e) => this._submitRecipe(e));
     root.querySelector("#close-add")?.addEventListener("click", () => this._closeAddModal());
@@ -807,6 +891,10 @@ class RecipeBookPanel extends HTMLElement {
       this._applyZoomTransform();
     });
     root.querySelector("#zoom-reset")?.addEventListener("click", () => this._resetZoom());
+    root.querySelector("#btn-download-photo")?.addEventListener("click", () => {
+      const url = activeImg?.url || this._selectedRecipe?.image_url;
+      this._downloadCurrentImage(this._selectedRecipe, url, this._detailImageIndex);
+    });
 
     root.querySelector("#delete-recipe")?.addEventListener("click", () => {
       this._deleteRecipe(this._selectedRecipe);
