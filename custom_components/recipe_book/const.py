@@ -17,6 +17,7 @@ MEDIA_SUBDIR = "www/recipe_book"
 MEDIA_URL_BASE = "/local/recipe_book"
 
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_NOTE_CHARS = 2000
 
 ALLOWED_IMAGE_TYPES: dict[str, str] = {
     "image/jpeg": ".jpg",

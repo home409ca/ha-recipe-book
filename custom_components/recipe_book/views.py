@@ -18,6 +18,7 @@ from .const import (
     ALLOWED_IMAGE_TYPES,
     DEFAULT_CATEGORIES,
     DOMAIN,
+    MAX_NOTE_CHARS,
     MAX_UPLOAD_BYTES,
     MEDIA_URL_BASE,
     STORAGE_KEY,
@@ -70,14 +71,35 @@ class RecipeStorage:
         self._recipes: list[dict[str, Any]] = []
         self._categories: list[str] = list(DEFAULT_CATEGORIES)
 
+    @staticmethod
+    def _recipe_filenames(recipe: dict[str, Any]) -> list[str]:
+        files = recipe.get("filenames")
+        if isinstance(files, list) and files:
+            return [f for f in files if isinstance(f, str) and f]
+        legacy = recipe.get("filename")
+        return [legacy] if isinstance(legacy, str) and legacy else []
+
     async def async_load(self) -> None:
-        """Load persisted data and clean up orphaned image files."""
+        """Load persisted data, normalize legacy entries, and clean up orphans."""
         async with self._lock:
             data = await self._store.async_load()
             if isinstance(data, dict):
                 raw_recipes = data.get("recipes")
                 if isinstance(raw_recipes, list):
-                    self._recipes = [r for r in raw_recipes if isinstance(r, dict)]
+                    normalized: list[dict[str, Any]] = []
+                    for r in raw_recipes:
+                        if not isinstance(r, dict):
+                            continue
+                        files = self._recipe_filenames(r)
+                        cover_idx = int(r.get("cover_index", 0) or 0)
+                        if cover_idx < 0 or cover_idx >= len(files):
+                            cover_idx = 0
+                        entry = dict(r)
+                        entry["filenames"] = files
+                        entry["cover_index"] = cover_idx
+                        entry["note"] = str(r.get("note", "") or "")
+                        normalized.append(entry)
+                    self._recipes = normalized
                 raw_cats = data.get("categories")
                 if isinstance(raw_cats, list) and raw_cats:
                     merged = list(DEFAULT_CATEGORIES)
@@ -93,11 +115,9 @@ class RecipeStorage:
 
     async def _cleanup_orphans_unlocked(self) -> None:
         """Remove files in media_dir not referenced by any recipe."""
-        known_files = {
-            r.get("filename")
-            for r in self._recipes
-            if isinstance(r.get("filename"), str)
-        }
+        known_files: set[str] = set()
+        for r in self._recipes:
+            known_files.update(self._recipe_filenames(r))
 
         def _delete_orphans() -> int:
             if not self.media_dir.exists():
@@ -112,12 +132,18 @@ class RecipeStorage:
                         entry.unlink()
                         removed += 1
                     except OSError as err:
-                        _LOGGER.warning("Nie udało się usunąć osieroconego pliku %s: %s", entry.name, err)
+                        _LOGGER.warning(
+                            "Nie udało się usunąć osieroconego pliku %s: %s",
+                            entry.name,
+                            err,
+                        )
             return removed
 
         removed_count = await self.hass.async_add_executor_job(_delete_orphans)
         if removed_count:
-            _LOGGER.info("Usunięto %s osieroconych zdjęć z %s", removed_count, self.media_dir)
+            _LOGGER.info(
+                "Usunięto %s osieroconych zdjęć z %s", removed_count, self.media_dir
+            )
 
     async def _save_unlocked(self) -> None:
         await self._store.async_save(
@@ -125,13 +151,24 @@ class RecipeStorage:
         )
 
     def _serialize(self, recipe: dict[str, Any]) -> dict[str, Any]:
-        filename = recipe["filename"]
+        files = self._recipe_filenames(recipe)
+        cover_idx = int(recipe.get("cover_index", 0) or 0)
+        if cover_idx < 0 or cover_idx >= len(files):
+            cover_idx = 0
+        urls = [f"{MEDIA_URL_BASE}/{fn}" for fn in files]
+        cover_url = urls[cover_idx] if urls else ""
         return {
             "id": recipe["id"],
             "title": recipe["title"],
             "category": recipe["category"],
+            "note": str(recipe.get("note", "") or ""),
             "created_at": recipe["created_at"],
-            "image_url": f"{MEDIA_URL_BASE}/{filename}",
+            "cover_index": cover_idx,
+            "image_url": cover_url,
+            "images": [
+                {"index": i, "url": u, "is_cover": i == cover_idx}
+                for i, u in enumerate(urls)
+            ],
         }
 
     async def list_recipes(self, query: str = "", category: str = "") -> dict[str, Any]:
@@ -142,13 +179,19 @@ class RecipeStorage:
             for r in self._recipes:
                 if cat and cat != "Wszystkie" and r.get("category") != cat:
                     continue
-                if q and q not in str(r.get("title", "")).lower():
+                haystack = f"{r.get('title', '')} {r.get('note', '')}".lower()
+                if q and q not in haystack:
                     continue
                 items.append(self._serialize(r))
             return {"categories": list(self._categories), "recipes": items}
 
     async def create_recipe(
-        self, title: str, category: str, content_type: str, data: bytes
+        self,
+        title: str,
+        category: str,
+        note: str,
+        cover_index: int,
+        uploads: list[tuple[str, bytes]],
     ) -> dict[str, Any]:
         clean_title = title.strip()
         if not clean_title:
@@ -157,48 +200,109 @@ class RecipeStorage:
             raise ValueError("Nazwa przepisu jest zbyt długa (maks. 160 znaków).")
 
         clean_category = category.strip() or "Inne"
-        if len(data) == 0:
-            raise ValueError("Plik zdjęcia jest pusty.")
-        if len(data) > MAX_UPLOAD_BYTES:
-            raise ValueError("Zdjęcie jest zbyt duże (maks. 15 MB).")
+        clean_note = note.strip()[:MAX_NOTE_CHARS]
 
-        ext = _detect_image_extension(content_type, data)
-        if ext is None:
-            raise ValueError("Nieobsługiwany format zdjęcia. Dozwolone: JPG, PNG, WEBP, HEIC.")
+        if not uploads:
+            raise ValueError("Wybierz co najmniej jedno zdjęcie.")
 
-        recipe_id = uuid.uuid4().hex
-        safe_filename = f"{recipe_id}{ext}"
-        target_path = _safe_resolve_inside(self.media_dir, safe_filename)
-        if target_path is None:
-            raise ValueError("Nieprawidłowa ścieżka zapisu zdjęcia.")
+        saved_paths: list[Path] = []
+        filenames: list[str] = []
 
-        def _write_file() -> None:
-            self.media_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.media_dir / f".tmp_{recipe_id}{ext}"
-            tmp_path.write_bytes(data)
-            tmp_path.replace(target_path)
+        try:
+            for content_type, data in uploads:
+                if len(data) == 0:
+                    raise ValueError("Jeden z plików zdjęcia jest pusty.")
+                if len(data) > MAX_UPLOAD_BYTES:
+                    raise ValueError("Zdjęcie jest zbyt duże (maks. 15 MB).")
+                ext = _detect_image_extension(content_type, data)
+                if ext is None:
+                    raise ValueError(
+                        "Nieobsługiwany format zdjęcia. Dozwolone: JPG, PNG, WEBP, HEIC."
+                    )
 
-        await self.hass.async_add_executor_job(_write_file)
+                photo_id = uuid.uuid4().hex
+                safe_filename = f"{photo_id}{ext}"
+                target_path = _safe_resolve_inside(self.media_dir, safe_filename)
+                if target_path is None:
+                    raise ValueError("Nieprawidłowa ścieżka zapisu zdjęcia.")
 
-        record = {
-            "id": recipe_id,
-            "title": clean_title,
-            "category": clean_category,
-            "filename": safe_filename,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
+                def _write_file(
+                    path: Path = target_path,
+                    payload: bytes = data,
+                    pid: str = photo_id,
+                    ext_s: str = ext,
+                ) -> None:
+                    self.media_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_path = self.media_dir / f".tmp_{pid}{ext_s}"
+                    tmp_path.write_bytes(payload)
+                    tmp_path.replace(path)
 
+                await self.hass.async_add_executor_job(_write_file)
+                saved_paths.append(target_path)
+                filenames.append(safe_filename)
+
+            safe_cover = cover_index if 0 <= cover_index < len(filenames) else 0
+            recipe_id = uuid.uuid4().hex
+            record = {
+                "id": recipe_id,
+                "title": clean_title,
+                "category": clean_category,
+                "note": clean_note,
+                "filenames": filenames,
+                "cover_index": safe_cover,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+            async with self._lock:
+                if clean_category not in self._categories:
+                    self._categories.append(clean_category)
+                self._recipes.insert(0, record)
+                try:
+                    await self._save_unlocked()
+                except Exception:
+                    self._recipes = [
+                        r for r in self._recipes if r.get("id") != recipe_id
+                    ]
+                    raise
+                return self._serialize(record)
+        except Exception:
+            for p in saved_paths:
+                await self.hass.async_add_executor_job(
+                    lambda path=p: path.unlink(missing_ok=True)
+                )
+            raise
+
+    async def update_recipe(
+        self,
+        recipe_id: str,
+        note: str | None = None,
+        cover_index: int | None = None,
+    ) -> dict[str, Any] | None:
         async with self._lock:
-            if clean_category not in self._categories:
-                self._categories.append(clean_category)
-            self._recipes.insert(0, record)
+            idx = next(
+                (i for i, r in enumerate(self._recipes) if r.get("id") == recipe_id),
+                None,
+            )
+            if idx is None:
+                return None
+
+            backup = [dict(r) for r in self._recipes]
+            record = dict(self._recipes[idx])
+            files = self._recipe_filenames(record)
+            record["filenames"] = files
+
+            if note is not None:
+                record["note"] = note.strip()[:MAX_NOTE_CHARS]
+            if cover_index is not None:
+                if cover_index < 0 or cover_index >= len(files):
+                    raise ValueError("Nieprawidłowy indeks zdjęcia głównego.")
+                record["cover_index"] = cover_index
+
+            self._recipes[idx] = record
             try:
                 await self._save_unlocked()
             except Exception:
-                self._recipes = [r for r in self._recipes if r.get("id") != recipe_id]
-                await self.hass.async_add_executor_job(
-                    lambda: target_path.unlink(missing_ok=True)
-                )
+                self._recipes = backup
                 raise
             return self._serialize(record)
 
@@ -212,8 +316,7 @@ class RecipeStorage:
                 return False
 
             record = self._recipes[idx]
-            filename = str(record.get("filename", ""))
-            target_path = _safe_resolve_inside(self.media_dir, filename)
+            filenames = self._recipe_filenames(record)
 
             backup = list(self._recipes)
             self._recipes.pop(idx)
@@ -223,10 +326,12 @@ class RecipeStorage:
                 self._recipes = backup
                 raise
 
-            if target_path is not None:
-                await self.hass.async_add_executor_job(
-                    lambda: target_path.unlink(missing_ok=True)
-                )
+            for fn in filenames:
+                target_path = _safe_resolve_inside(self.media_dir, fn)
+                if target_path is not None:
+                    await self.hass.async_add_executor_job(
+                        lambda path=target_path: path.unlink(missing_ok=True)
+                    )
             return True
 
 
@@ -256,7 +361,9 @@ class RecipeCollectionView(HomeAssistantView):
     async def post(self, request: web.Request) -> web.Response:
         storage = _get_storage(request)
         if not (request.content_type or "").startswith("multipart/"):
-            return self.json_message("Oczekiwano żądania multipart/form-data.", status_code=400)
+            return self.json_message(
+                "Oczekiwano żądania multipart/form-data.", status_code=400
+            )
 
         try:
             reader = await request.multipart()
@@ -265,8 +372,9 @@ class RecipeCollectionView(HomeAssistantView):
 
         title = ""
         category = "Inne"
-        image_bytes: bytes | None = None
-        image_content_type = ""
+        note = ""
+        cover_index = 0
+        uploads: list[tuple[str, bytes]] = []
         total_read = 0
 
         while True:
@@ -280,6 +388,15 @@ class RecipeCollectionView(HomeAssistantView):
             elif field_name == "category":
                 raw = await part.read(decode=False)
                 category = raw.decode("utf-8", errors="replace").strip() or "Inne"
+            elif field_name == "note":
+                raw = await part.read(decode=False)
+                note = raw.decode("utf-8", errors="replace").strip()
+            elif field_name == "cover_index":
+                raw = await part.read(decode=False)
+                try:
+                    cover_index = int(raw.decode("utf-8", errors="replace").strip())
+                except ValueError:
+                    cover_index = 0
             elif field_name == "image":
                 image_content_type = part.headers.get("Content-Type", "")
                 chunks: list[bytes] = []
@@ -288,47 +405,101 @@ class RecipeCollectionView(HomeAssistantView):
                     if not chunk:
                         break
                     total_read += len(chunk)
-                    if total_read > MAX_UPLOAD_BYTES:
-                        return self.json_message("Zdjęcie jest zbyt duże (maks. 15 MB).", status_code=413)
+                    if total_read > MAX_UPLOAD_BYTES * 6:
+                        return self.json_message(
+                            "Łączny rozmiar zdjęć jest zbyt duży.", status_code=413
+                        )
                     chunks.append(chunk)
-                image_bytes = b"".join(chunks)
+                uploads.append((image_content_type, b"".join(chunks)))
 
-        if image_bytes is None:
+        if not uploads:
             return self.json_message("Brak pliku zdjęcia.", status_code=400)
 
         try:
             created = await storage.create_recipe(
                 title=title,
                 category=category,
-                content_type=image_content_type,
-                data=image_bytes,
+                note=note,
+                cover_index=cover_index,
+                uploads=uploads,
             )
         except ValueError as err:
             return self.json_message(str(err), status_code=400)
         except Exception:
             _LOGGER.exception("Błąd podczas zapisywania przepisu")
-            return self.json_message("Wystąpił błąd podczas zapisywania przepisu.", status_code=500)
+            return self.json_message(
+                "Wystąpił błąd podczas zapisywania przepisu.", status_code=500
+            )
 
         return self.json({"recipe": created}, status_code=201)
 
 
 class RecipeItemView(HomeAssistantView):
-    """DELETE /api/recipe_book/recipes/{recipe_id}."""
+    """PATCH and DELETE /api/recipe_book/recipes/{recipe_id}."""
 
     url = "/api/recipe_book/recipes/{recipe_id}"
     name = "api:recipe_book:recipe_item"
     requires_auth = True
 
+    async def patch(self, request: web.Request, recipe_id: str) -> web.Response:
+        storage = _get_storage(request)
+        if not recipe_id or not recipe_id.isalnum():
+            return self.json_message(
+                "Nieprawidłowy identyfikator przepisu.", status_code=400
+            )
+
+        try:
+            body = await request.json()
+        except Exception:
+            return self.json_message("Nieprawidłowy JSON.", status_code=400)
+
+        if not isinstance(body, dict):
+            return self.json_message("Nieprawidłowe dane.", status_code=400)
+
+        note = (
+            body["note"]
+            if "note" in body and isinstance(body["note"], str)
+            else None
+        )
+        cover_index = (
+            body["cover_index"]
+            if "cover_index" in body
+            and isinstance(body["cover_index"], int)
+            and not isinstance(body["cover_index"], bool)
+            else None
+        )
+
+        try:
+            updated = await storage.update_recipe(
+                recipe_id=recipe_id, note=note, cover_index=cover_index
+            )
+        except ValueError as err:
+            return self.json_message(str(err), status_code=400)
+        except Exception:
+            _LOGGER.exception("Błąd podczas aktualizacji przepisu %s", recipe_id)
+            return self.json_message(
+                "Wystąpił błąd podczas zapisywania zmian.", status_code=500
+            )
+
+        if updated is None:
+            return self.json_message("Nie znaleziono przepisu.", status_code=404)
+
+        return self.json({"recipe": updated})
+
     async def delete(self, request: web.Request, recipe_id: str) -> web.Response:
         storage = _get_storage(request)
         if not recipe_id or not recipe_id.isalnum():
-            return self.json_message("Nieprawidłowy identyfikator przepisu.", status_code=400)
+            return self.json_message(
+                "Nieprawidłowy identyfikator przepisu.", status_code=400
+            )
 
         try:
             deleted = await storage.delete_recipe(recipe_id)
         except Exception:
             _LOGGER.exception("Błąd podczas usuwania przepisu %s", recipe_id)
-            return self.json_message("Wystąpił błąd podczas usuwania przepisu.", status_code=500)
+            return self.json_message(
+                "Wystąpił błąd podczas usuwania przepisu.", status_code=500
+            )
 
         if not deleted:
             return self.json_message("Nie znaleziono przepisu.", status_code=404)
