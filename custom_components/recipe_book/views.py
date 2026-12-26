@@ -589,8 +589,29 @@ class RecipeItemView(HomeAssistantView):
 
     async def patch(self, request: web.Request, recipe_id: str) -> web.Response:
         storage = _get_storage(request)
+
+        if recipe_id == "categories":
+            content_type = request.content_type or ""
+            if not content_type.startswith("application/json"):
+                return self.json_message("Oczekiwano JSON.", status_code=400)
+            try:
+                body = await request.json()
+            except Exception:
+                return self.json_message("Nieprawidłowy JSON.", status_code=400)
+
+            raw_cat = body.get("category", "") if isinstance(body, dict) else ""
+            clean_cat = str(raw_cat).strip()[:60]
+            if not clean_cat:
+                return self.json_message("Nazwa kategorii jest wymagana.", status_code=400)
+
+            async with storage._lock:
+                if clean_cat not in storage._categories:
+                    storage._categories.append(clean_cat)
+                    await storage._save_unlocked()
+                cats = list(storage._categories)
+            return self.json({"categories": cats})
+
         if not recipe_id or not recipe_id.isalnum():
-            if False:
             return self.json_message(
                 "Nieprawidłowy identyfikator przepisu.", status_code=400
             )
@@ -678,9 +699,6 @@ class RecipeItemView(HomeAssistantView):
                 if clean_cat not in storage._categories:
                     storage._categories.append(clean_cat)
                     await storage._save_unlocked()
-                cats = list(storage._categories)
-            if recipe_id == "categories":
-                return self.json({"categories": cats})
 
         note = (
             body["note"]
