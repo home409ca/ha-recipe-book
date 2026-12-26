@@ -25,6 +25,7 @@ class RecipeBookPanel extends HTMLElement {
     this._noteDraft = "";
     this._savingNote = false;
     this._submitting = false;
+    this._highQuality = false;
     this._submitError = "";
     this._selectedFiles = [];
     this._coverIndex = 0;
@@ -144,6 +145,63 @@ class RecipeBookPanel extends HTMLElement {
     this._render();
   }
 
+  async _prepareUploadFile(file, highQuality) {
+    if (!file || highQuality) return file;
+    const type = (file.type || "").toLowerCase();
+    if (type.includes("heic") || type.includes("heif")) return file;
+
+    const maxSide = 1920;
+    const quality = 0.82;
+
+    try {
+      let bitmap = null;
+      let width = 0;
+      let height = 0;
+
+      if (typeof createImageBitmap === "function") {
+        bitmap = await createImageBitmap(file);
+        width = bitmap.width;
+        height = bitmap.height;
+      } else {
+        const url = URL.createObjectURL(file);
+        try {
+          const img = await new Promise((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = reject;
+            el.src = url;
+          });
+          bitmap = img;
+          width = img.naturalWidth || img.width;
+          height = img.naturalHeight || img.height;
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      }
+
+      if (!width || !height) return file;
+      const scale = Math.min(1, maxSide / Math.max(width, height));
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return file;
+      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+      if (typeof bitmap.close === "function") bitmap.close();
+
+      const blob = await new Promise((resolve) =>
+        canvas.toBlob(resolve, "image/jpeg", quality)
+      );
+      if (!blob || blob.size >= file.size) return file;
+      return new File([blob], "recipe.jpg", { type: "image/jpeg" });
+    } catch (_) {
+      return file;
+    }
+  }
+
   async _submitRecipe(e) {
     e.preventDefault();
     if (this._submitting) return;
@@ -173,8 +231,14 @@ class RecipeBookPanel extends HTMLElement {
     formData.append("category", category);
     formData.append("note", note);
     formData.append("cover_index", String(this._coverIndex));
-    this._selectedFiles.forEach((item, idx) => {
-      formData.append("image", item.file, `recipe_${idx}.jpg`);
+    const preparedFiles = await Promise.all(
+      this._selectedFiles.map((item) =>
+        this._prepareUploadFile(item.file, this._highQuality)
+      )
+    );
+    preparedFiles.forEach((file, idx) => {
+      const ext = file.type === "image/png" ? "png" : "jpg";
+      formData.append("image", file, `recipe_${idx}.${ext}`);
     });
 
     try {
@@ -502,7 +566,7 @@ class RecipeBookPanel extends HTMLElement {
           </select>
         </div>
         ${this._error ? `<div class="error">${this._escapeHtml(this._error)}</div>` : ""}
-        ${this._loading ? `<div class="status">Ładowanie przepisów...</div>` : this._recipes.length === 0 ? `<div class="status">Brak przepisów spełniających kryteria.</div>` : `<div class="grid">${this._recipes.map((r) => `<article class="card" data-id="${this._escapeHtml(r.id)}"><img src="${this._escapeHtml(r.image_url)}" alt="${this._escapeHtml(r.title)}" loading="lazy" /><div class="card-body"><div class="card-title">${this._escapeHtml(r.title)}</div><div class="card-cat">${this._escapeHtml(r.category)}${(r.images?.length || 0) > 1 ? ` · ${r.images.length} zdj.` : ""}</div></div></article>`).join("")}</div>`}
+        ${this._loading ? `<div class="status">Ładowanie przepisów...</div>` : this._recipes.length === 0 ? `<div class="status">Brak przepisów spełniających kryteria.</div>` : `<div class="grid">${this._recipes.map((r) => `<article class="card" data-id="${this._escapeHtml(r.id)}"><img src="${this._escapeHtml(r.image_url)}" alt="${this._escapeHtml(r.title)}" loading="lazy" decoding="async" /><div class="card-body"><div class="card-title">${this._escapeHtml(r.title)}</div><div class="card-cat">${this._escapeHtml(r.category)}${(r.images?.length || 0) > 1 ? ` · ${r.images.length} zdj.` : ""}</div></div></article>`).join("")}</div>`}
       </div>
 
       ${this._modalOpen ? `
@@ -522,6 +586,12 @@ class RecipeBookPanel extends HTMLElement {
               <select id="recipe-category">
                 ${this._categories.map((cat) => `<option value="${this._escapeHtml(cat)}">${this._escapeHtml(cat)}</option>`).join("")}
               </select>
+            </div>
+            <div class="field">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <input id="recipe-hq" type="checkbox" style="width:auto;min-height:auto;" ${this._highQuality ? "checked" : ""} />
+                <span>Wyższa jakość zdjęcia (bez kompresji — wolniejsze ładowanie)</span>
+              </label>
             </div>
             <div class="field">
               <label for="recipe-note">Komentarz / notatka (opcjonalnie)</label>
@@ -584,7 +654,7 @@ class RecipeBookPanel extends HTMLElement {
             </div>
 
             <div class="zoom-stage" id="zoom-stage">
-              <img class="zoom-img" id="zoom-img" src="${this._escapeHtml(activeImg?.url || this._selectedRecipe.image_url)}" alt="${this._escapeHtml(this._selectedRecipe.title)}" />
+              <img class="zoom-img" id="zoom-img" decoding="async" src="${this._escapeHtml(activeImg?.url || this._selectedRecipe.image_url)}" alt="${this._escapeHtml(this._selectedRecipe.title)}" />
             </div>
 
             ${detailImages.length > 1 ? `
@@ -644,6 +714,9 @@ class RecipeBookPanel extends HTMLElement {
       });
     });
 
+    root.querySelector("#recipe-hq")?.addEventListener("change", (e) => {
+      this._highQuality = Boolean(e.target.checked);
+    });
     root.querySelector("#add-form")?.addEventListener("submit", (e) => this._submitRecipe(e));
     root.querySelector("#close-add")?.addEventListener("click", () => this._closeAddModal());
     root.querySelector("#cancel-add")?.addEventListener("click", () => this._closeAddModal());
