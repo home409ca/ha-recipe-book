@@ -60,30 +60,47 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Recipe Book from a config entry."""
     await async_setup(hass, {})
 
-    if not hass.data[DOMAIN].get("panel_registered"):
-        # async_register_built_in_panel jest synchroniczne w aktualnym HA
+    panels = hass.data.get("frontend_panels", {})
+    panel_config = {
+        "_panel_custom": {
+            "name": "recipe-book-panel",
+            "module_url": FRONTEND_SCRIPT_URL,
+        }
+    }
+
+    if PANEL_URL_PATH in panels:
         frontend.async_register_built_in_panel(
             hass,
             component_name="custom",
             sidebar_title=PANEL_TITLE,
             sidebar_icon=PANEL_ICON,
             frontend_url_path=PANEL_URL_PATH,
-            config={
-                "_panel_custom": {
-                    "name": "recipe-book-panel",
-                    "module_url": FRONTEND_SCRIPT_URL,
-                }
-            },
+            config=panel_config,
+            require_admin=False,
+            update=True,
+        )
+    else:
+        frontend.async_register_built_in_panel(
+            hass,
+            component_name="custom",
+            sidebar_title=PANEL_TITLE,
+            sidebar_icon=PANEL_ICON,
+            frontend_url_path=PANEL_URL_PATH,
+            config=panel_config,
             require_admin=False,
         )
-        hass.data[DOMAIN]["panel_registered"] = True
 
+    hass.data[DOMAIN]["panel_registered"] = True
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    if hass.data.get(DOMAIN, {}).get("panel_registered"):
-        frontend.async_remove_panel(hass, PANEL_URL_PATH, frontend_url_path_update=True) if False else frontend.async_remove_panel(hass, PANEL_URL_PATH)
-        hass.data[DOMAIN]["panel_registered"] = False
+    panels = hass.data.get("frontend_panels", {})
+    if PANEL_URL_PATH in panels:
+        try:
+            frontend.async_remove_panel(hass, PANEL_URL_PATH)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Nie udało się usunąć panelu %s przy odładowaniu", PANEL_URL_PATH)
+    hass.data.get(DOMAIN, {})["panel_registered"] = False
     return True
