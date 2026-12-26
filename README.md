@@ -11,7 +11,7 @@ Prosta, prywatna integracja dla **Home Assistant** (zgodna z **HACS**), umożliw
 
 ## Instalacja przez HACS
 1. W Home Assistant przejdź do **HACS** → **Integracje** → menu (⋮) → **Niestandardowe repozytoria**.
-2. Dodaj URL repozytorium `https://github.com/rzareba/ha-recipe-book`, kategoria: **Integration**.
+2. Dodaj URL repozytorium `https://github.com/home409ca/ha-recipe-book`, kategoria: **Integration**.
 3. Zainstaluj **Recipe Book** i uruchom ponownie Home Assistant.
 4. Przejdź do **Ustawienia** → **Urządzenia oraz usługi** → **Dodaj integrację** → wyszukaj **Recipe Book**.
 5. W panelu bocznym pojawi się pozycja **Moje przepisy**.

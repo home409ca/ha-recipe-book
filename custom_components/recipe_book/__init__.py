@@ -61,7 +61,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await async_setup(hass, {})
 
     if not hass.data[DOMAIN].get("panel_registered"):
-        await frontend.async_register_built_in_panel(
+        # async_register_built_in_panel jest synchroniczne w aktualnym HA
+        frontend.async_register_built_in_panel(
             hass,
             component_name="custom",
             sidebar_title=PANEL_TITLE,
@@ -83,6 +84,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     if hass.data.get(DOMAIN, {}).get("panel_registered"):
-        frontend.async_remove_panel(hass, PANEL_URL_PATH)
+        frontend.async_remove_panel(hass, PANEL_URL_PATH, frontend_url_path_update=True) if False else frontend.async_remove_panel(hass, PANEL_URL_PATH)
         hass.data[DOMAIN]["panel_registered"] = False
     return True
