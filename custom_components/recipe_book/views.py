@@ -306,6 +306,152 @@ class RecipeStorage:
                 raise
             return self._serialize(record)
 
+    async def add_recipe_images(
+        self, recipe_id: str, uploads: list[tuple[str, bytes]]
+    ) -> dict[str, Any] | None:
+        """Append new images to an existing recipe."""
+        if not uploads:
+            raise ValueError("Wybierz co najmniej jedno zdjęcie.")
+
+        saved_paths: list[Path] = []
+        new_filenames: list[str] = []
+
+        try:
+            for content_type, data in uploads:
+                if len(data) == 0:
+                    raise ValueError("Jeden z plików zdjęcia jest pusty.")
+                if len(data) > MAX_UPLOAD_BYTES:
+                    raise ValueError("Zdjęcie jest zbyt duże (maks. 15 MB).")
+                ext = _detect_image_extension(content_type, data)
+                if ext is None:
+                    raise ValueError(
+                        "Nieobsługiwany format zdjęcia. Dozwolone: JPG, PNG, WEBP, HEIC."
+                    )
+
+                photo_id = uuid.uuid4().hex
+                safe_filename = f"{photo_id}{ext}"
+                target_path = _safe_resolve_inside(self.media_dir, safe_filename)
+                if target_path is None:
+                    raise ValueError("Nieprawidłowa ścieżka zapisu zdjęcia.")
+
+                def _write_file(
+                    path: Path = target_path,
+                    payload: bytes = data,
+                    pid: str = photo_id,
+                    ext_s: str = ext,
+                ) -> None:
+                    self.media_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_path = self.media_dir / f".tmp_{pid}{ext_s}"
+                    tmp_path.write_bytes(payload)
+                    tmp_path.replace(path)
+
+                await self.hass.async_add_executor_job(_write_file)
+                saved_paths.append(target_path)
+                new_filenames.append(safe_filename)
+
+            async with self._lock:
+                idx = next(
+                    (i for i, r in enumerate(self._recipes) if r.get("id") == recipe_id),
+                    None,
+                )
+                if idx is None:
+                    raise KeyError(recipe_id)
+
+                backup = [dict(r) for r in self._recipes]
+                record = dict(self._recipes[idx])
+                files = list(self._recipe_filenames(record))
+                files.extend(new_filenames)
+                record["filenames"] = files
+                self._recipes[idx] = record
+                try:
+                    await self._save_unlocked()
+                except Exception:
+                    self._recipes = backup
+                    raise
+                return self._serialize(record)
+        except KeyError:
+            for p in saved_paths:
+                await self.hass.async_add_executor_job(
+                    lambda path=p: path.unlink(missing_ok=True)
+                )
+            return None
+        except Exception:
+            for p in saved_paths:
+                await self.hass.async_add_executor_job(
+                    lambda path=p: path.unlink(missing_ok=True)
+                )
+            raise
+
+    async def replace_recipe_image(
+        self, recipe_id: str, index: int, content_type: str, data: bytes
+    ) -> dict[str, Any] | None:
+        """Replace a single image at `index` and delete the old file safely."""
+        if len(data) == 0:
+            raise ValueError("Plik zdjęcia jest pusty.")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise ValueError("Zdjęcie jest zbyt duże (maks. 15 MB).")
+        ext = _detect_image_extension(content_type, data)
+        if ext is None:
+            raise ValueError(
+                "Nieobsługiwany format zdjęcia. Dozwolone: JPG, PNG, WEBP, HEIC."
+            )
+
+        photo_id = uuid.uuid4().hex
+        safe_filename = f"{photo_id}{ext}"
+        target_path = _safe_resolve_inside(self.media_dir, safe_filename)
+        if target_path is None:
+            raise ValueError("Nieprawidłowa ścieżka zapisu zdjęcia.")
+
+        def _write_file() -> None:
+            self.media_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.media_dir / f".tmp_{photo_id}{ext}"
+            tmp_path.write_bytes(data)
+            tmp_path.replace(target_path)
+
+        await self.hass.async_add_executor_job(_write_file)
+
+        old_path: Path | None = None
+        async with self._lock:
+            idx = next(
+                (i for i, r in enumerate(self._recipes) if r.get("id") == recipe_id),
+                None,
+            )
+            if idx is None:
+                await self.hass.async_add_executor_job(
+                    lambda: target_path.unlink(missing_ok=True)
+                )
+                return None
+
+            backup = [dict(r) for r in self._recipes]
+            record = dict(self._recipes[idx])
+            files = list(self._recipe_filenames(record))
+            if index < 0 or index >= len(files):
+                await self.hass.async_add_executor_job(
+                    lambda: target_path.unlink(missing_ok=True)
+                )
+                raise ValueError("Nieprawidłowy indeks zdjęcia do podmiany.")
+
+            old_filename = files[index]
+            old_path = _safe_resolve_inside(self.media_dir, old_filename)
+            files[index] = safe_filename
+            record["filenames"] = files
+            self._recipes[idx] = record
+
+            try:
+                await self._save_unlocked()
+            except Exception:
+                self._recipes = backup
+                await self.hass.async_add_executor_job(
+                    lambda: target_path.unlink(missing_ok=True)
+                )
+                raise
+
+        if old_path is not None and old_path != target_path:
+            await self.hass.async_add_executor_job(
+                lambda p=old_path: p.unlink(missing_ok=True)
+            )
+        return self._serialize(record)
+
     async def delete_recipe(self, recipe_id: str) -> bool:
         async with self._lock:
             idx = next(
@@ -447,6 +593,74 @@ class RecipeItemView(HomeAssistantView):
             return self.json_message(
                 "Nieprawidłowy identyfikator przepisu.", status_code=400
             )
+
+        content_type = request.content_type or ""
+        if content_type.startswith("multipart/"):
+            try:
+                reader = await request.multipart()
+            except Exception:
+                return self.json_message("Nieprawidłowe dane formularza.", status_code=400)
+
+            action = "add"
+            replace_index = -1
+            uploads: list[tuple[str, bytes]] = []
+            total_read = 0
+
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                field = part.name or ""
+                if field == "action":
+                    raw = await part.read(decode=False)
+                    action = raw.decode("utf-8", errors="replace").strip()
+                elif field == "replace_index":
+                    raw = await part.read(decode=False)
+                    try:
+                        replace_index = int(raw.decode("utf-8", errors="replace").strip())
+                    except ValueError:
+                        replace_index = -1
+                elif field == "image":
+                    img_ct = part.headers.get("Content-Type", "")
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = await part.read_chunk(size=65536)
+                        if not chunk:
+                            break
+                        total_read += len(chunk)
+                        if total_read > MAX_UPLOAD_BYTES * 6:
+                            return self.json_message(
+                                "Łączny rozmiar zdjęć jest zbyt duży.", status_code=413
+                            )
+                        chunks.append(chunk)
+                    uploads.append((img_ct, b"".join(chunks)))
+
+            try:
+                if action == "replace":
+                    if not uploads:
+                        return self.json_message("Brak pliku zdjęcia.", status_code=400)
+                    img_ct, img_bytes = uploads[0]
+                    updated = await storage.replace_recipe_image(
+                        recipe_id=recipe_id,
+                        index=replace_index,
+                        content_type=img_ct,
+                        data=img_bytes,
+                    )
+                else:
+                    updated = await storage.add_recipe_images(
+                        recipe_id=recipe_id, uploads=uploads
+                    )
+            except ValueError as err:
+                return self.json_message(str(err), status_code=400)
+            except Exception:
+                _LOGGER.exception("Błąd podczas aktualizacji zdjęć przepisu %s", recipe_id)
+                return self.json_message(
+                    "Wystąpił błąd podczas zapisywania zdjęć.", status_code=500
+                )
+
+            if updated is None:
+                return self.json_message("Nie znaleziono przepisu.", status_code=404)
+            return self.json({"recipe": updated})
 
         try:
             body = await request.json()

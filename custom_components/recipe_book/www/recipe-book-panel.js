@@ -224,6 +224,49 @@ class RecipeBookPanel extends HTMLElement {
     }
   }
 
+  async _uploadDetailImages(files, replaceIndex = null) {
+    const recipe = this._selectedRecipe;
+    const list = Array.from(files || []);
+    if (!recipe || !list.length) return;
+
+    const formData = new FormData();
+    if (replaceIndex !== null) {
+      formData.append("action", "replace");
+      formData.append("replace_index", String(replaceIndex));
+      formData.append("image", list[0], "replace.jpg");
+    } else {
+      formData.append("action", "add");
+      list.forEach((file, idx) => formData.append("image", file, `extra_${idx}.jpg`));
+    }
+
+    const resp = await fetch(`/api/recipe_book/recipes/${recipe.id}`, {
+      method: "PATCH",
+      headers: this._authHeaders(),
+      credentials: "same-origin",
+      body: formData,
+    });
+    if (!resp.ok) {
+      let msg = `Błąd zapisu zdjęcia (${resp.status})`;
+      try {
+        const data = await resp.json();
+        if (data?.message) msg = data.message;
+      } catch (_) {}
+      this._error = msg;
+      this._render();
+      return;
+    }
+
+    const data = await resp.json();
+    if (data?.recipe) {
+      this._selectedRecipe = data.recipe;
+      this._recipes = this._recipes.map((r) =>
+        r.id === data.recipe.id ? data.recipe : r
+      );
+      this._render();
+      this._resetZoom();
+    }
+  }
+
   async _saveNote() {
     if (!this._selectedRecipe || this._savingNote) return;
     const textarea = this.shadowRoot?.querySelector("#detail-note");
@@ -529,6 +572,10 @@ class RecipeBookPanel extends HTMLElement {
             <div class="zoom-bar">
               <span class="zoom-badge" id="zoom-badge">100%</span>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-detail-add-photo">+ Dodaj zdjęcie</button>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-detail-replace-photo">Podmień to zdjęcie</button>
+                <input id="detail-input-add" class="hidden-input" type="file" accept="image/*" multiple />
+                <input id="detail-input-replace" class="hidden-input" type="file" accept="image/*" />
                 ${activeImg && !activeImg.is_cover ? `<button type="button" class="btn btn-sm btn-secondary" id="btn-set-cover">Ustaw jako główne</button>` : ""}
                 <button type="button" class="btn btn-sm btn-secondary" id="zoom-out">-</button>
                 <button type="button" class="btn btn-sm btn-secondary" id="zoom-reset">Reset</button>
@@ -649,6 +696,22 @@ class RecipeBookPanel extends HTMLElement {
         this._render();
         this._resetZoom();
       });
+    });
+
+    const detailAddBtn = root.querySelector("#btn-detail-add-photo");
+    const detailAddInput = root.querySelector("#detail-input-add");
+    detailAddBtn?.addEventListener("click", () => detailAddInput?.click());
+    detailAddInput?.addEventListener("change", async (e) => {
+      await this._uploadDetailImages(e.target.files, null);
+      e.target.value = "";
+    });
+
+    const detailReplaceBtn = root.querySelector("#btn-detail-replace-photo");
+    const detailReplaceInput = root.querySelector("#detail-input-replace");
+    detailReplaceBtn?.addEventListener("click", () => detailReplaceInput?.click());
+    detailReplaceInput?.addEventListener("change", async (e) => {
+      await this._uploadDetailImages(e.target.files, this._detailImageIndex);
+      e.target.value = "";
     });
 
     root.querySelector("#btn-set-cover")?.addEventListener("click", () => {
