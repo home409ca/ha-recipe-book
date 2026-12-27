@@ -199,7 +199,7 @@ class RecipeStorage:
             "note": str(recipe.get("note", "") or ""),
             "created_at": recipe["created_at"],
             "cover_index": cover_idx,
-            "image_url": cover_url,
+            "image_url": cover_url or (f"/api/recipe_book/media/{files[0]}" if files else ""),
             "images": [
                 {"index": i, "url": u, "is_cover": i == cover_idx}
                 for i, u in enumerate(urls)
@@ -334,6 +334,7 @@ class RecipeStorage:
                 if not clean_cat:
                     raise ValueError("Nazwa kategorii jest wymagana.")
                 record["category"] = clean_cat
+                record["filenames"] = files
                 cats = list(getattr(self, "_categories", []))
                 if clean_cat not in cats:
                     cats.append(clean_cat)
@@ -563,8 +564,6 @@ class RecipeImageView(HomeAssistantView):
             "X-Content-Type-Options": "nosniff",
         }
         return web.FileResponse(path=file_to_send, headers=headers)
-
-
 class RecipeCollectionView(HomeAssistantView):
     """GET and POST /api/recipe_book/recipes."""
 

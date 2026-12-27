@@ -529,6 +529,29 @@ class RecipeBookPanel extends HTMLElement {
     return Math.hypot(b.x - a.x, b.y - a.y);
   }
 
+  _bindImageAuthFallback() {
+    const imgs = Array.from(this.shadowRoot?.querySelectorAll("img") || []);
+    for (const img of imgs) {
+      if (img.dataset.authFallbackBound) continue;
+      img.dataset.authFallbackBound = "1";
+      img.addEventListener("error", async () => {
+        if (img.dataset.authRetried) return;
+        img.dataset.authRetried = "1";
+        const src = img.getAttribute("src") || "";
+        if (!src.startsWith("/api/recipe_book/media/")) return;
+        try {
+          const resp = await fetch(src, {
+            headers: this._authHeaders(),
+            credentials: "same-origin",
+          });
+          if (!resp.ok) return;
+          const blob = await resp.blob();
+          img.src = URL.createObjectURL(blob);
+        } catch (_) {}
+      });
+    }
+  }
+
   _bindZoomEvents() {
     const stage = this.shadowRoot?.querySelector("#zoom-stage");
     if (!stage) return;
@@ -903,6 +926,7 @@ class RecipeBookPanel extends HTMLElement {
     `;
     this._bindEvents();
     this._bindZoomEvents();
+    this._bindImageAuthFallback();
     this._applyZoomTransform();
   }
 
