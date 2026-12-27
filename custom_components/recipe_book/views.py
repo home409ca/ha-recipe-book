@@ -277,6 +277,7 @@ class RecipeStorage:
         recipe_id: str,
         note: str | None = None,
         cover_index: int | None = None,
+        category: str | None = None,
     ) -> dict[str, Any] | None:
         async with self._lock:
             idx = next(
@@ -293,6 +294,13 @@ class RecipeStorage:
 
             if note is not None:
                 record["note"] = note.strip()[:MAX_NOTE_CHARS]
+            if category is not None:
+                clean_cat = category.strip()[:60]
+                if not clean_cat:
+                    raise ValueError("Nazwa kategorii jest wymagana.")
+                record["category"] = clean_cat
+                if clean_cat not in self._categories:
+                    self._categories.append(clean_cat)
             if cover_index is not None:
                 if cover_index < 0 or cover_index >= len(files):
                     raise ValueError("Nieprawidłowy indeks zdjęcia głównego.")
