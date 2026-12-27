@@ -25,6 +25,7 @@ class RecipeBookPanel extends HTMLElement {
     this._noteDraft = "";
     this._noteOpen = false;
     this._menuOpen = false;
+    this._categoryPickerOpen = false;
     this._savingNote = false;
     this._submitting = false;
     this._submitError = "";
@@ -36,6 +37,7 @@ class RecipeBookPanel extends HTMLElement {
     this._draftNote = "";
     this._newCategory = "";
     this._searchDebounce = null;
+    this._listAbort = null;
     this._initialized = false;
 
     this._zoomScale = 1;
@@ -64,6 +66,16 @@ class RecipeBookPanel extends HTMLElement {
     return headers;
   }
 
+  _mergeCategories(incoming) {
+    const merged = [...this._categories];
+    for (const c of incoming || []) {
+      if (typeof c === "string" && c.trim() && !merged.includes(c.trim())) {
+        merged.push(c.trim());
+      }
+    }
+    this._categories = merged;
+  }
+
   async _fetchRecipes() {
     if (!this._hass) return;
     this._loading = true;
@@ -76,18 +88,29 @@ class RecipeBookPanel extends HTMLElement {
       params.set("category", this._category);
     }
 
+    if (this._listAbort) {
+      try { this._listAbort.abort(); } catch (_) {}
+    }
+    const controller = new AbortController();
+    this._listAbort = controller;
+
     try {
       const resp = await fetch(`/api/recipe_book/recipes?${params.toString()}`, {
         headers: this._authHeaders(),
         credentials: "same-origin",
+        signal: controller.signal,
       });
       if (!resp.ok) throw new Error((await resp.text()) || `Błąd HTTP ${resp.status}`);
       const data = await resp.json();
       this._recipes = Array.isArray(data.recipes) ? data.recipes : [];
       if (Array.isArray(data.categories) && data.categories.length) {
-        this._categories = data.categories;
+        this._mergeCategories(data.categories);
+      }
+      for (const r of this._recipes) {
+        if (r?.category) this._mergeCategories([r.category]);
       }
     } catch (err) {
+      if (err?.name === "AbortError") return;
       this._error = `Nie udało się pobrać przepisów: ${err.message || err}`;
     } finally {
       this._loading = false;
@@ -283,12 +306,12 @@ class RecipeBookPanel extends HTMLElement {
       });
       if (resp.ok) {
         const data = await resp.json();
-        if (Array.isArray(data.categories)) this._categories = data.categories;
-      } else if (!this._categories.includes(name)) {
-        this._categories = [...this._categories, name];
+        if (Array.isArray(data.categories)) this._mergeCategories(data.categories);
+      } else {
+        this._mergeCategories([name]);
       }
     } catch (_) {
-      if (!this._categories.includes(name)) this._categories = [...this._categories, name];
+      this._mergeCategories([name]);
     }
 
     this._draftCategory = name;
@@ -303,15 +326,24 @@ class RecipeBookPanel extends HTMLElement {
       credentials: "same-origin",
       body: JSON.stringify(payload),
     });
-    if (!resp.ok) throw new Error(`Błąd zapisu (${resp.status})`);
+    if (!resp.ok) {
+      let msg = `Błąd zapisu (${resp.status})`;
+      try {
+        const errData = await resp.json();
+        if (errData?.message) msg = errData.message;
+      } catch (_) {}
+      throw new Error(msg);
+    }
     const data = await resp.json();
     if (data?.recipe) {
-      this._selectedRecipe = data.recipe;
-      this._noteDraft = data.recipe.note || "";
-      this._recipes = this._recipes.map((r) => (r.id === data.recipe.id ? data.recipe : r));
-      if (Array.isArray(data.recipe.category) === false && data.recipe.category && !this._categories.includes(data.recipe.category)) {
-        this._categories = [...this._categories, data.recipe.category];
+      const updated = { ...data.recipe };
+      if (payload.category && updated.category !== payload.category) {
+        updated.category = payload.category;
       }
+      this._mergeCategories([updated.category]);
+      this._selectedRecipe = updated;
+      this._noteDraft = updated.note || "";
+      this._recipes = this._recipes.map((r) => (r.id === updated.id ? updated : r));
       this._render();
     }
   }
@@ -337,6 +369,9 @@ class RecipeBookPanel extends HTMLElement {
     if (!this._selectedRecipe || !category) return;
     try {
       await this._patchRecipe(this._selectedRecipe.id, { category });
+      this._categoryPickerOpen = false;
+      this._menuOpen = false;
+      this._render();
     } catch (err) {
       this._error = `Nie udało się zmienić kategorii: ${err.message || err}`;
       this._render();
@@ -346,6 +381,7 @@ class RecipeBookPanel extends HTMLElement {
   async _setCover(index) {
     if (!this._selectedRecipe) return;
     this._menuOpen = false;
+    this._categoryPickerOpen = false;
     try {
       await this._patchRecipe(this._selectedRecipe.id, { cover_index: index });
     } catch (err) {
@@ -359,6 +395,7 @@ class RecipeBookPanel extends HTMLElement {
     const list = Array.from(files || []);
     if (!recipe || !list.length) return;
     this._menuOpen = false;
+    this._categoryPickerOpen = false;
 
     const prepared = await Promise.all(
       list.map((f) => this._prepareUploadFile(f, this._highQuality))
@@ -403,6 +440,7 @@ class RecipeBookPanel extends HTMLElement {
   async _downloadCurrentImage(recipe, imageUrl, index) {
     if (!imageUrl) return;
     this._menuOpen = false;
+    this._categoryPickerOpen = false;
     const safeTitle =
       String(recipe?.title || "przepis")
         .toLowerCase()
@@ -432,6 +470,7 @@ class RecipeBookPanel extends HTMLElement {
   async _deleteRecipe(recipe) {
     if (!recipe?.id) return;
     this._menuOpen = false;
+    this._categoryPickerOpen = false;
     if (!window.confirm(`Usunąć przepis „${recipe.title}” wraz ze zdjęciami?`)) return;
 
     try {
@@ -474,9 +513,15 @@ class RecipeBookPanel extends HTMLElement {
   }
 
   _applyZoomTransform() {
+    const stage = this.shadowRoot?.querySelector("#zoom-stage");
     const img = this.shadowRoot?.querySelector("#zoom-img");
     const badge = this.shadowRoot?.querySelector("#zoom-badge");
-    if (img) img.style.transform = `translate3d(${this._zoomX}px, ${this._zoomY}px, 0) scale(${this._zoomScale})`;
+    if (stage) {
+      stage.style.touchAction = this._zoomScale > 1 ? "none" : "pan-y";
+    }
+    if (img) {
+      img.style.transform = `translate3d(${this._zoomX}px, ${this._zoomY}px, 0) scale(${this._zoomScale})`;
+    }
     if (badge) badge.textContent = `${Math.round(this._zoomScale * 100)}%`;
   }
 
@@ -489,25 +534,34 @@ class RecipeBookPanel extends HTMLElement {
     if (!stage) return;
 
     stage.addEventListener("pointerdown", (e) => {
-      stage.setPointerCapture?.(e.pointerId);
-      this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
       const now = Date.now();
-      if (this._pointers.size === 1 && now - this._lastTapTime < 280) {
+      const isDoubleTap = this._pointers.size === 0 && now - this._lastTapTime < 280;
+      this._lastTapTime = now;
+
+      if (isDoubleTap) {
+        e.preventDefault();
         this._zoomScale = this._zoomScale > 1 ? 1 : 2.5;
         this._clampZoom();
         this._applyZoomTransform();
         this._lastTapTime = 0;
         return;
       }
-      this._lastTapTime = now;
+
+      if (this._zoomScale <= 1 && e.pointerType === "touch") {
+        // Przy 1x pozwól na natywne przewijanie całej karty palcem w pionie
+        this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        return;
+      }
+
+      stage.setPointerCapture?.(e.pointerId);
+      this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       if (this._pointers.size === 2) {
         const [p1, p2] = [...this._pointers.values()];
         this._pinchStartDist = Math.max(1, this._distance(p1, p2));
         this._pinchStartScale = this._zoomScale;
         this._panStart = null;
-      } else if (this._pointers.size === 1) {
+      } else if (this._pointers.size === 1 && this._zoomScale > 1) {
         this._panStart = { x: e.clientX, y: e.clientY, originX: this._zoomX, originY: this._zoomY };
       }
     });
@@ -517,11 +571,18 @@ class RecipeBookPanel extends HTMLElement {
       this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       if (this._pointers.size === 2) {
+        e.preventDefault();
+        stage.style.touchAction = "none";
         const [p1, p2] = [...this._pointers.values()];
-        this._zoomScale = this._pinchStartScale * (Math.max(1, this._distance(p1, p2)) / this._pinchStartDist);
+        this._zoomScale = this._pinchStartScale * (Math.max(1, this._distance(p1, p2)) / Math.max(1, this._pinchStartDist || this._distance(p1, p2)));
+        if (!this._pinchStartDist) {
+          this._pinchStartDist = Math.max(1, this._distance(p1, p2));
+          this._pinchStartScale = this._zoomScale;
+        }
         this._clampZoom();
         this._applyZoomTransform();
       } else if (this._pointers.size === 1 && this._panStart && this._zoomScale > 1) {
+        e.preventDefault();
         this._zoomX = this._panStart.originX + (e.clientX - this._panStart.x);
         this._zoomY = this._panStart.originY + (e.clientY - this._panStart.y);
         this._clampZoom();
@@ -551,6 +612,51 @@ class RecipeBookPanel extends HTMLElement {
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  _formatRichText(raw) {
+    const lines = String(raw || "").replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    let inList = false;
+
+    const inlineFmt = (s) =>
+      this._escapeHtml(s)
+        .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/\*(.+?)\*/g, "<em>$1</em>");
+
+    const closeList = () => {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+    };
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        closeList();
+        out.push('<div class="fmt-gap"></div>');
+        continue;
+      }
+      if (/^###\s+/.test(trimmed)) {
+        closeList();
+        out.push(`<h4>${inlineFmt(trimmed.replace(/^###\s+/, ""))}</h4>`);
+      } else if (/^##?\s+/.test(trimmed)) {
+        closeList();
+        out.push(`<h3>${inlineFmt(trimmed.replace(/^##?\s+/, ""))}</h3>`);
+      } else if (/^[-*•]\s+/.test(trimmed)) {
+        if (!inList) {
+          out.push("<ul>");
+          inList = true;
+        }
+        out.push(`<li>${inlineFmt(trimmed.replace(/^[-*•]\s+/, ""))}</li>`);
+      } else {
+        closeList();
+        out.push(`<p>${inlineFmt(line)}</p>`);
+      }
+    }
+    closeList();
+    return out.join("");
   }
 
   _render() {
@@ -587,16 +693,17 @@ class RecipeBookPanel extends HTMLElement {
         .status { background: var(--card-background-color, #fff); color: var(--secondary-text-color, #666); }
         .error { background: rgba(219, 68, 55, 0.14); color: var(--error-color, #db4437); }
         .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 999; display: flex; align-items: center; justify-content: center; padding: 6px; }
-        .modal { width: 100%; max-width: 560px; max-height: 95vh; overflow-y: auto; background: var(--card-background-color, #fff); color: var(--primary-text-color, #212121); border-radius: 14px; padding: 12px; box-sizing: border-box; }
+        .modal { width: 100%; max-width: 560px; max-height: 95vh; overflow-y: auto; -webkit-overflow-scrolling: touch; background: var(--card-background-color, #fff); color: var(--primary-text-color, #212121); border-radius: 14px; padding: 12px; box-sizing: border-box; }
         .modal-full { max-width: 1000px; padding: 10px; }
         .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; position: relative; }
         .modal-title { margin: 0; font-size: 1.1rem; font-weight: 600; line-height: 1.2; }
         .header-actions { display: flex; align-items: center; gap: 6px; }
-        .gear-menu { position: absolute; right: 0; top: 44px; z-index: 20; min-width: 200px; background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, rgba(0,0,0,0.16)); border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.28); padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+        .gear-menu { position: absolute; right: 0; top: 44px; z-index: 20; min-width: 220px; background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, rgba(0,0,0,0.16)); border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.28); padding: 6px; display: flex; flex-direction: column; gap: 4px; }
         .gear-item { width: 100%; text-align: left; background: transparent; color: var(--primary-text-color, #212121); border: none; border-radius: 8px; padding: 10px 12px; font-size: 0.9rem; cursor: pointer; }
         .gear-item:hover { background: var(--secondary-background-color, rgba(0,0,0,0.06)); }
         .gear-item.danger { color: var(--error-color, #db4437); }
-        .zoom-stage { position: relative; width: 100%; height: min(74vh, 660px); overflow: hidden; border-radius: 10px; background: #0d0d0d; touch-action: none; user-select: none; -webkit-user-select: none; }
+        .gear-cat-box { padding: 6px; border-top: 1px solid var(--divider-color, rgba(0,0,0,0.12)); margin-top: 2px; }
+        .zoom-stage { position: relative; width: 100%; height: min(74vh, 660px); overflow: hidden; border-radius: 10px; background: #0d0d0d; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
         .zoom-img { width: 100%; height: 100%; object-fit: contain; transform-origin: center center; will-change: transform; pointer-events: none; }
         .zoom-overlay { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; }
         .zoom-badge { pointer-events: auto; background: rgba(0,0,0,0.65); color: #fff; font-size: 0.78rem; padding: 4px 8px; border-radius: 999px; }
@@ -607,9 +714,12 @@ class RecipeBookPanel extends HTMLElement {
         .thumb img { width: 76px; height: 56px; object-fit: cover; display: block; }
         .cover-badge { position: absolute; top: 3px; left: 3px; background: var(--primary-color, #03a9f4); color: #fff; font-size: 0.68rem; padding: 1px 5px; border-radius: 5px; }
         .note-box { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--secondary-background-color, rgba(0,0,0,0.05)); }
-        .note-formatted { white-space: pre-wrap; word-break: break-word; font-size: 0.92rem; line-height: 1.45; margin-bottom: 8px; }
-        .detail-meta { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-        .detail-meta select { max-width: 240px; padding: 6px 10px; font-size: 0.86rem; }
+        .note-formatted { font-size: 0.94rem; line-height: 1.5; margin-bottom: 10px; }
+        .note-formatted p { margin: 0 0 6px; }
+        .note-formatted h3, .note-formatted h4 { margin: 10px 0 4px; }
+        .note-formatted ul { margin: 4px 0 8px; padding-left: 20px; }
+        .note-formatted li { margin-bottom: 3px; }
+        .fmt-gap { height: 8px; }
         .field { margin-bottom: 12px; }
         .field label { display: block; font-size: 0.88rem; font-weight: 500; margin-bottom: 5px; }
         .photo-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -646,7 +756,7 @@ class RecipeBookPanel extends HTMLElement {
                     const rHasNote = Boolean((r.note || "").trim());
                     return `
                       <article class="card" data-id="${this._escapeHtml(r.id)}">
-                        <img src="${this._escapeHtml(r.image_url)}" alt="${this._escapeHtml(r.title)}" loading="lazy" decoding="async" />
+                        <img src="${this._escapeHtml(r.image_url)}${r.image_url.includes("?") ? "&" : "?"}thumb=1" alt="${this._escapeHtml(r.title)}" loading="lazy" decoding="async" fetchpriority="low" />
                         <div class="card-body">
                           <div>
                             <div class="card-title">${this._escapeHtml(r.title)}</div>
@@ -713,7 +823,7 @@ class RecipeBookPanel extends HTMLElement {
               </label>
             </div>
             <div class="field">
-              <label for="recipe-note">Komentarz / przepis tekstowy (wieloliniowy)</label>
+              <label for="recipe-note">Komentarz / przepis tekstowy (wspiera **pogrubienie**, listy - , nagłówki #)</label>
               <textarea id="recipe-note" maxlength="2000" placeholder="Wklej lub wpisz komentarz / przepis...">${this._escapeHtml(this._draftNote)}</textarea>
             </div>
             <div class="modal-footer">
@@ -740,6 +850,14 @@ class RecipeBookPanel extends HTMLElement {
                   <button type="button" class="gear-item" id="menu-replace-photo">Podmień to zdjęcie</button>
                   ${activeImg && !activeImg.is_cover ? `<button type="button" class="gear-item" id="menu-set-cover">Ustaw jako główne</button>` : ""}
                   <button type="button" class="gear-item" id="menu-download">Pobierz zdjęcie</button>
+                  <button type="button" class="gear-item" id="menu-change-category">Zmień kategorię (${this._escapeHtml(this._selectedRecipe.category || "Inne")})</button>
+                  ${this._categoryPickerOpen ? `
+                    <div class="gear-cat-box">
+                      <select id="detail-category">
+                        ${this._categories.map((cat) => `<option value="${this._escapeHtml(cat)}" ${cat === this._selectedRecipe.category ? "selected" : ""}>${this._escapeHtml(cat)}</option>`).join("")}
+                      </select>
+                    </div>
+                  ` : ""}
                   <button type="button" class="gear-item danger" id="menu-delete">Usuń przepis</button>
                 </div>
               ` : ""}
@@ -748,7 +866,7 @@ class RecipeBookPanel extends HTMLElement {
             </div>
 
             <div class="zoom-stage" id="zoom-stage">
-              <img class="zoom-img" id="zoom-img" src="${this._escapeHtml(activeImg?.url || this._selectedRecipe.image_url)}" alt="${this._escapeHtml(this._selectedRecipe.title)}" decoding="async" />
+              <img class="zoom-img" id="zoom-img" src="${this._escapeHtml(activeImg?.url || this._selectedRecipe.image_url)}" alt="${this._escapeHtml(this._selectedRecipe.title)}" decoding="async" fetchpriority="high" />
               <div class="zoom-overlay">
                 <span class="zoom-badge" id="zoom-badge">100%</span>
                 <div class="zoom-controls">
@@ -770,16 +888,10 @@ class RecipeBookPanel extends HTMLElement {
               </div>
             ` : ""}
 
-            <div class="detail-meta">
-              <select id="detail-category">
-                ${this._categories.map((cat) => `<option value="${this._escapeHtml(cat)}" ${cat === this._selectedRecipe.category ? "selected" : ""}>${this._escapeHtml(cat)}</option>`).join("")}
-              </select>
-            </div>
-
             ${this._noteOpen ? `
               <div class="note-box">
-                ${hasNote ? `<div class="note-formatted">${this._escapeHtml(this._selectedRecipe.note)}</div>` : ""}
-                <textarea id="detail-note" maxlength="2000" placeholder="Wklej lub wpisz komentarz / przepis...">${this._escapeHtml(this._noteDraft)}</textarea>
+                ${hasNote ? `<div class="note-formatted">${this._formatRichText(this._selectedRecipe.note)}</div>` : ""}
+                <textarea id="detail-note" maxlength="2000" placeholder="Wklej lub wpisz komentarz / przepis (**pogrubienie**, - lista, # nagłówek)...">${this._escapeHtml(this._noteDraft)}</textarea>
                 <div class="modal-footer">
                   <button type="button" class="btn btn-sm" id="btn-save-note" ${this._savingNote ? "disabled" : ""}>${this._savingNote ? "Zapisywanie..." : "Zapisz komentarz"}</button>
                 </div>
@@ -791,6 +903,7 @@ class RecipeBookPanel extends HTMLElement {
     `;
     this._bindEvents();
     this._bindZoomEvents();
+    this._applyZoomTransform();
   }
 
   _bindEvents() {
@@ -799,7 +912,7 @@ class RecipeBookPanel extends HTMLElement {
     root.querySelector("#search-input")?.addEventListener("input", (e) => {
       this._search = e.target.value;
       clearTimeout(this._searchDebounce);
-      this._searchDebounce = setTimeout(() => this._fetchRecipes(), 220);
+      this._searchDebounce = setTimeout(() => this._fetchRecipes(), 320);
     });
     root.querySelector("#category-filter")?.addEventListener("change", (e) => {
       this._category = e.target.value;
@@ -814,6 +927,7 @@ class RecipeBookPanel extends HTMLElement {
       this._noteDraft = found.note || "";
       this._noteOpen = openNote;
       this._menuOpen = false;
+      this._categoryPickerOpen = false;
       this._render();
       this._resetZoom();
     };
@@ -858,7 +972,7 @@ class RecipeBookPanel extends HTMLElement {
       btn.addEventListener("click", () => { this._removeDraftFile(Number(btn.getAttribute("data-idx") || 0)); });
     });
 
-    const closeDetail = () => { this._selectedRecipe = null; this._menuOpen = false; this._render(); };
+    const closeDetail = () => { this._selectedRecipe = null; this._menuOpen = false; this._categoryPickerOpen = false; this._render(); };
     root.querySelector("#close-detail")?.addEventListener("click", closeDetail);
     root.querySelector("#detail-backdrop")?.addEventListener("click", (e) => {
       if (e.target === e.currentTarget) closeDetail();
@@ -867,11 +981,13 @@ class RecipeBookPanel extends HTMLElement {
     root.querySelector("#btn-toggle-note")?.addEventListener("click", () => {
       this._noteOpen = !this._noteOpen;
       this._menuOpen = false;
+      this._categoryPickerOpen = false;
       this._render();
     });
     root.querySelector("#btn-gear")?.addEventListener("click", (e) => {
       e.stopPropagation();
       this._menuOpen = !this._menuOpen;
+      if (!this._menuOpen) this._categoryPickerOpen = false;
       this._render();
     });
 
@@ -887,6 +1003,10 @@ class RecipeBookPanel extends HTMLElement {
       const detailImages = this._selectedRecipe?.images || [];
       const activeImg = detailImages[this._detailImageIndex] || detailImages[0] || null;
       this._downloadCurrentImage(this._selectedRecipe, activeImg?.url || this._selectedRecipe?.image_url, this._detailImageIndex);
+    });
+    root.querySelector("#menu-change-category")?.addEventListener("click", () => {
+      this._categoryPickerOpen = !this._categoryPickerOpen;
+      this._render();
     });
     root.querySelector("#menu-delete")?.addEventListener("click", () => this._deleteRecipe(this._selectedRecipe));
 

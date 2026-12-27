@@ -145,6 +145,41 @@ class RecipeStorage:
                 "Usunięto %s osieroconych zdjęć z %s", removed_count, self.media_dir
             )
 
+    async def ensure_thumb(self, filename: str, max_side: int = 480) -> Path | None:
+        """Return path to cached thumbnail if Pillow is available, else original file."""
+        src_path = _safe_resolve_inside(self.media_dir, filename)
+        if src_path is None or not src_path.exists():
+            return None
+
+        thumbs_dir = self.media_dir / "thumbs"
+        thumb_path = _safe_resolve_inside(thumbs_dir, f"{src_path.stem}_{max_side}.jpg")
+        if thumb_path is None:
+            return src_path
+        if thumb_path.exists() and thumb_path.stat().st_mtime >= src_path.stat().st_mtime:
+            return thumb_path
+
+        def _make() -> Path:
+            try:
+                from PIL import Image, ImageOps  # type: ignore
+            except Exception:
+                return src_path
+
+            try:
+                thumbs_dir.mkdir(parents=True, exist_ok=True)
+                with Image.open(src_path) as im:
+                    im = ImageOps.exif_transpose(im)
+                    if im.mode not in ("RGB", "L"):
+                        im = im.convert("RGB")
+                    im.thumbnail((max_side, max_side))
+                    tmp = thumbs_dir / f".tmp_{src_path.stem}_{max_side}.jpg"
+                    im.save(tmp, format="JPEG", quality=78, optimize=True)
+                    tmp.replace(thumb_path)
+                return thumb_path
+            except Exception:
+                return src_path
+
+        return await self.hass.async_add_executor_job(_make)
+
     async def _save_unlocked(self) -> None:
         await self._store.async_save(
             {"categories": self._categories, "recipes": self._recipes}
@@ -155,7 +190,7 @@ class RecipeStorage:
         cover_idx = int(recipe.get("cover_index", 0) or 0)
         if cover_idx < 0 or cover_idx >= len(files):
             cover_idx = 0
-        urls = [f"{MEDIA_URL_BASE}/{fn}" for fn in files]
+        urls = [f"/api/recipe_book/media/{fn}" for fn in files]
         cover_url = urls[cover_idx] if urls else ""
         return {
             "id": recipe["id"],
@@ -295,12 +330,14 @@ class RecipeStorage:
             if note is not None:
                 record["note"] = note.strip()[:MAX_NOTE_CHARS]
             if category is not None:
-                clean_cat = category.strip()[:60]
+                clean_cat = " ".join(category.strip().split())[:60]
                 if not clean_cat:
                     raise ValueError("Nazwa kategorii jest wymagana.")
                 record["category"] = clean_cat
-                if clean_cat not in self._categories:
-                    self._categories.append(clean_cat)
+                cats = list(getattr(self, "_categories", []))
+                if clean_cat not in cats:
+                    cats.append(clean_cat)
+                self._categories = cats
             if cover_index is not None:
                 if cover_index < 0 or cover_index >= len(files):
                     raise ValueError("Nieprawidłowy indeks zdjęcia głównego.")
@@ -495,6 +532,37 @@ def _get_storage(request: web.Request) -> RecipeStorage:
     if not isinstance(storage, RecipeStorage):
         raise web.HTTPServiceUnavailable(text="Magazyn przepisów nie jest gotowy.")
     return storage
+
+
+class RecipeImageView(HomeAssistantView):
+    """GET /api/recipe_book/media/{filename} with optional ?thumb=1 and cache headers."""
+
+    url = "/api/recipe_book/media/{filename}"
+    name = "api:recipe_book:media"
+    requires_auth = True
+
+    async def get(self, request: web.Request, filename: str) -> web.Response:
+        storage = _get_storage(request)
+        target = _safe_resolve_inside(storage.media_dir, filename)
+        if target is None or not target.is_file():
+            return self.json_message("Nie znaleziono pliku.", status_code=404)
+
+        use_thumb = request.query.get("thumb") in ("1", "true", "yes")
+        file_to_send = target
+        if use_thumb and hasattr(storage, "ensure_thumb"):
+            thumb = await storage.ensure_thumb(target.name, max_side=480)
+            if thumb is not None and thumb.is_file():
+                file_to_send = thumb
+
+        headers = {
+            "Cache-Control": (
+                "public, max-age=86400, immutable"
+                if use_thumb
+                else "private, max-age=3600"
+            ),
+            "X-Content-Type-Options": "nosniff",
+        }
+        return web.FileResponse(path=file_to_send, headers=headers)
 
 
 class RecipeCollectionView(HomeAssistantView):

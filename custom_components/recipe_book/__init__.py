@@ -19,7 +19,7 @@ from .const import (
     PANEL_URL_PATH,
     STATIC_URL_BASE,
 )
-from .views import RecipeCollectionView, RecipeItemView, RecipeStorage
+from .views import RecipeCollectionView, RecipeItemView, RecipeStorage, RecipeImageView
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +47,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
         hass.http.register_view(RecipeCollectionView())
         hass.http.register_view(RecipeItemView())
+        hass.http.register_view(RecipeImageView())
 
         storage = RecipeStorage(hass, media_dir=media_dir)
         await storage.async_load()
