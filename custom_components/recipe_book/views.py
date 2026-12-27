@@ -180,6 +180,32 @@ class RecipeStorage:
 
         return await self.hass.async_add_executor_job(_make)
 
+    async def rebuild_thumbs(self, max_side: int = 480) -> int:
+        """Delete existing thumbs/ cache and regenerate thumbnails for all recipes."""
+        thumbs_dir = self.media_dir / "thumbs"
+
+        def _clear() -> None:
+            if thumbs_dir.exists():
+                for entry in thumbs_dir.iterdir():
+                    if entry.is_file():
+                        entry.unlink(missing_ok=True)
+
+        await self.hass.async_add_executor_job(_clear)
+
+        known_files: list[str] = []
+        async with self._lock:
+            for r in self._recipes:
+                for fn in self._recipe_filenames(r):
+                    if fn not in known_files:
+                        known_files.append(fn)
+
+        rebuilt = 0
+        for fn in known_files:
+            path = await self.ensure_thumb(fn, max_side=max_side)
+            if path is not None and path.parent == thumbs_dir:
+                rebuilt += 1
+        return rebuilt
+
     async def _save_unlocked(self) -> None:
         await self._store.async_save(
             {"categories": self._categories, "recipes": self._recipes}

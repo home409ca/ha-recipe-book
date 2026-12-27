@@ -50,6 +50,12 @@ class RecipeBookPanel extends HTMLElement {
     this._lastTapTime = 0;
   }
 
+  connectedCallback() {
+    if (this._initialized && this._hass) {
+      this._fetchRecipes();
+    }
+  }
+
   set hass(hass) {
     this._hass = hass;
     if (!this._initialized) {
@@ -95,7 +101,8 @@ class RecipeBookPanel extends HTMLElement {
     this._listAbort = controller;
 
     try {
-      const resp = await fetch(`/api/recipe_book/recipes?${params.toString()}`, {
+      params.set("_ts", String(Date.now()));
+    const resp = await fetch(`/api/recipe_book/recipes?${params.toString()}`, {
         headers: this._authHeaders(),
         credentials: "same-origin",
         signal: controller.signal,

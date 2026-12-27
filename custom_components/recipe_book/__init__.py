@@ -24,6 +24,16 @@ from .views import RecipeCollectionView, RecipeItemView, RecipeStorage, RecipeIm
 _LOGGER = logging.getLogger(__name__)
 
 
+def _panel_module_url(hass: object, base_url: str) -> str:
+    """Append file mtime cache-busting query param to panel JS URL."""
+    panel_path = Path(__file__).resolve().parent / "www" / "recipe-book-panel.js"
+    try:
+        version = int(panel_path.stat().st_mtime)
+    except OSError:
+        version = 0
+    sep = "&" if "?" in base_url else "?"
+    return f"{base_url}{sep}v={version}"
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Set up Recipe Book domain (views & static paths)."""
     hass.data.setdefault(DOMAIN, {})
