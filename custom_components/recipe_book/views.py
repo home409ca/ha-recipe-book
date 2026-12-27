@@ -373,6 +373,7 @@ class RecipeStorage:
             self._recipes[idx] = record
             try:
                 await self._save_unlocked()
+                _LOGGER.debug("Zapisano kategorię %s dla przepisu %s", record.get("category"), recipe_id)
             except Exception:
                 self._recipes = backup
                 raise

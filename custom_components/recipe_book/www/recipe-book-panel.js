@@ -282,7 +282,7 @@ class RecipeBookPanel extends HTMLElement {
         body: formData,
       });
       if (!resp.ok) {
-        let msg = `Błąd zapisu (${resp.status})`;
+        let msg = `Błąd zapisu kategorii/przepisu (${resp.status})`;
         try {
           const data = await resp.json();
           if (data?.message) msg = data.message;
