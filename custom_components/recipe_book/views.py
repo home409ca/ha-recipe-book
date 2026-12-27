@@ -147,18 +147,19 @@ class RecipeStorage:
 
     async def ensure_thumb(self, filename: str, max_side: int = 480) -> Path | None:
         """Return path to cached thumbnail if Pillow is available, else original file."""
-        src_path = _safe_resolve_inside(self.media_dir, filename)
-        if src_path is None or not src_path.exists():
-            return None
-
-        thumbs_dir = self.media_dir / "thumbs"
-        thumb_path = _safe_resolve_inside(thumbs_dir, f"{src_path.stem}_{max_side}.jpg")
-        if thumb_path is None:
-            return src_path
-        if thumb_path.exists() and thumb_path.stat().st_mtime >= src_path.stat().st_mtime:
-            return thumb_path
-
-        def _make() -> Path:
+        def _make() -> Path | None:
+            src_path = _safe_resolve_inside(self.media_dir, filename)
+            if src_path is None or not src_path.is_file():
+                return None
+            thumbs_dir = self.media_dir / "thumbs"
+            thumb_path = _safe_resolve_inside(thumbs_dir, f"{src_path.stem}_{max_side}.jpg")
+            if thumb_path is None:
+                return src_path
+            try:
+                if thumb_path.stat().st_mtime >= src_path.stat().st_mtime:
+                    return thumb_path
+            except OSError:
+                pass
             try:
                 from PIL import Image, ImageOps  # type: ignore
             except Exception:
@@ -167,13 +168,18 @@ class RecipeStorage:
             try:
                 thumbs_dir.mkdir(parents=True, exist_ok=True)
                 with Image.open(src_path) as im:
+                    if im.format == "JPEG":
+                        im.draft("RGB", (max_side, max_side))
                     im = ImageOps.exif_transpose(im)
                     if im.mode not in ("RGB", "L"):
                         im = im.convert("RGB")
                     im.thumbnail((max_side, max_side))
-                    tmp = thumbs_dir / f".tmp_{src_path.stem}_{max_side}.jpg"
-                    im.save(tmp, format="JPEG", quality=78, optimize=True)
-                    tmp.replace(thumb_path)
+                    tmp = thumbs_dir / f".tmp_{uuid.uuid4().hex}.jpg"
+                    try:
+                        im.save(tmp, format="JPEG", quality=85 if max_side > 480 else 78, optimize=True)
+                        tmp.replace(thumb_path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
                 return thumb_path
             except Exception:
                 return src_path
@@ -349,6 +355,7 @@ class RecipeStorage:
                 return None
 
             backup = [dict(r) for r in self._recipes]
+            categories = list(self._categories)
             record = dict(self._recipes[idx])
             files = self._recipe_filenames(record)
             record["filenames"] = files
@@ -360,22 +367,22 @@ class RecipeStorage:
                 if not clean_cat:
                     raise ValueError("Nazwa kategorii jest wymagana.")
                 record["category"] = clean_cat
-                record["filenames"] = files
-                cats = list(getattr(self, "_categories", []))
-                if clean_cat not in cats:
-                    cats.append(clean_cat)
-                self._categories = cats
+                if clean_cat not in categories:
+                    categories.append(clean_cat)
             if cover_index is not None:
                 if cover_index < 0 or cover_index >= len(files):
                     raise ValueError("Nieprawidłowy indeks zdjęcia głównego.")
                 record["cover_index"] = cover_index
 
+            previous_categories = self._categories
+            self._categories = categories
             self._recipes[idx] = record
             try:
                 await self._save_unlocked()
                 _LOGGER.debug("Zapisano kategorię %s dla przepisu %s", record.get("category"), recipe_id)
             except Exception:
                 self._recipes = backup
+                self._categories = previous_categories
                 raise
             return self._serialize(record)
 
@@ -571,20 +578,22 @@ class RecipeImageView(HomeAssistantView):
 
     async def get(self, request: web.Request, filename: str) -> web.Response:
         storage = _get_storage(request)
-        target = _safe_resolve_inside(storage.media_dir, filename)
-        if target is None or not target.is_file():
-            return self.json_message("Nie znaleziono pliku.", status_code=404)
-
         use_thumb = request.query.get("thumb") in ("1", "true", "yes")
-        file_to_send = target
-        if use_thumb and hasattr(storage, "ensure_thumb"):
-            thumb = await storage.ensure_thumb(target.name, max_side=480)
-            if thumb is not None and thumb.is_file():
-                file_to_send = thumb
+        if use_thumb:
+            max_side = 1200 if request.query.get("size") == "1200" else 480
+            file_to_send = await storage.ensure_thumb(filename, max_side=max_side)
+        else:
+            def _resolve_file() -> Path | None:
+                target = _safe_resolve_inside(storage.media_dir, filename)
+                return target if target is not None and target.is_file() else None
+
+            file_to_send = await storage.hass.async_add_executor_job(_resolve_file)
+        if file_to_send is None:
+            return self.json_message("Nie znaleziono pliku.", status_code=404)
 
         headers = {
             "Cache-Control": (
-                "public, max-age=86400, immutable"
+                "private, max-age=86400"
                 if use_thumb
                 else "private, max-age=3600"
             ),
@@ -604,7 +613,9 @@ class RecipeCollectionView(HomeAssistantView):
             query=request.query.get("q", ""),
             category=request.query.get("category", ""),
         )
-        return self.json(payload)
+        response = self.json(payload)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     async def post(self, request: web.Request) -> web.Response:
         storage = _get_storage(request)
@@ -702,14 +713,20 @@ class RecipeItemView(HomeAssistantView):
                 return self.json_message("Nieprawidłowy JSON.", status_code=400)
 
             raw_cat = body.get("category", "") if isinstance(body, dict) else ""
-            clean_cat = str(raw_cat).strip()[:60]
+            clean_cat = " ".join(raw_cat.split())[:60] if isinstance(raw_cat, str) else ""
             if not clean_cat:
                 return self.json_message("Nazwa kategorii jest wymagana.", status_code=400)
 
             async with storage._lock:
                 if clean_cat not in storage._categories:
-                    storage._categories.append(clean_cat)
-                    await storage._save_unlocked()
+                    previous_categories = storage._categories
+                    storage._categories = [*previous_categories, clean_cat]
+                    try:
+                        await storage._save_unlocked()
+                    except Exception:
+                        storage._categories = previous_categories
+                        _LOGGER.exception("Błąd podczas zapisywania kategorii")
+                        return self.json_message("Nie udało się zapisać kategorii.", status_code=500)
                 cats = list(storage._categories)
             return self.json({"categories": cats})
 
@@ -794,6 +811,12 @@ class RecipeItemView(HomeAssistantView):
         if not isinstance(body, dict):
             return self.json_message("Nieprawidłowe dane.", status_code=400)
 
+        category = body.get("category")
+        if "category" in body and (
+            not isinstance(category, str) or not category.strip()
+        ):
+            return self.json_message("Nazwa kategorii jest wymagana.", status_code=400)
+
         custom_cat = body.get("add_category")
         if isinstance(custom_cat, str) and custom_cat.strip():
             clean_cat = custom_cat.strip()[:60]
@@ -817,7 +840,7 @@ class RecipeItemView(HomeAssistantView):
 
         try:
             updated = await storage.update_recipe(
-                recipe_id=recipe_id, note=note, cover_index=cover_index
+                recipe_id=recipe_id, note=note, cover_index=cover_index, category=category
             )
         except ValueError as err:
             return self.json_message(str(err), status_code=400)

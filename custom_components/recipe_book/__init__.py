@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 
@@ -24,13 +25,10 @@ from .views import RecipeCollectionView, RecipeItemView, RecipeStorage, RecipeIm
 _LOGGER = logging.getLogger(__name__)
 
 
-def _panel_module_url(hass: object, base_url: str) -> str:
-    """Append file mtime cache-busting query param to panel JS URL."""
+def _panel_module_url(base_url: str) -> str:
+    """Version the panel by its contents, not by the copied file's timestamp."""
     panel_path = Path(__file__).resolve().parent / "www" / "recipe-book-panel.js"
-    try:
-        version = int(panel_path.stat().st_mtime)
-    except OSError:
-        version = 0
+    version = hashlib.sha256(panel_path.read_bytes()).hexdigest()[:16]
     sep = "&" if "?" in base_url else "?"
     return f"{base_url}{sep}v={version}"
 
@@ -72,10 +70,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await async_setup(hass, {})
 
     panels = hass.data.get("frontend_panels", {})
+    module_url = await hass.async_add_executor_job(_panel_module_url, FRONTEND_SCRIPT_URL)
+    # A running browser cannot redefine an already registered custom element.
+    # Give each module revision its own tag as well as a fresh URL.
+    panel_name = f"recipe-book-panel-{module_url.rsplit('=', 1)[-1]}"
     panel_config = {
         "_panel_custom": {
-            "name": "recipe-book-panel",
-            "module_url": FRONTEND_SCRIPT_URL,
+            "name": panel_name,
+            "module_url": module_url,
         }
     }
 

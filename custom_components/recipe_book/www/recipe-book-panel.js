@@ -7,6 +7,11 @@ const DEFAULT_CATEGORIES = [
   "Pieczywo",
   "Inne",
 ];
+const moduleRevision = new URL(import.meta.url).searchParams.get("v") || "";
+const PANEL_REVISION = /^[a-f0-9]{16}$/.test(moduleRevision) ? moduleRevision : "";
+const PANEL_NAME = PANEL_REVISION
+  ? `recipe-book-panel-${PANEL_REVISION}`
+  : "recipe-book-panel";
 
 class RecipeBookPanel extends HTMLElement {
   constructor() {
@@ -27,6 +32,7 @@ class RecipeBookPanel extends HTMLElement {
     this._menuOpen = false;
     this._categoryPickerOpen = false;
     this._savingNote = false;
+    this._savingCategory = false;
     this._submitting = false;
     this._submitError = "";
     this._selectedFiles = [];
@@ -38,6 +44,13 @@ class RecipeBookPanel extends HTMLElement {
     this._newCategory = "";
     this._searchDebounce = null;
     this._listAbort = null;
+    this._mediaAbort = null;
+    this._mediaObserver = null;
+    this._mediaUrls = new Set();
+    this._mediaSession = null;
+    this._mediaCache = new Map();
+    this._mediaCacheBytes = 0;
+    this._mediaPending = new Map();
     this._initialized = false;
 
     this._zoomScale = 1;
@@ -56,6 +69,18 @@ class RecipeBookPanel extends HTMLElement {
     }
   }
 
+  disconnectedCallback() {
+    this._clearMedia();
+    this._mediaSession?.abort();
+    this._mediaSession = null;
+    this._mediaCache.clear();
+    this._mediaCacheBytes = 0;
+    this._mediaPending.clear();
+    this._listAbort?.abort();
+    this._listAbort = null;
+    clearTimeout(this._searchDebounce);
+  }
+
   set hass(hass) {
     this._hass = hass;
     if (!this._initialized) {
@@ -70,6 +95,68 @@ class RecipeBookPanel extends HTMLElement {
     const token = this._hass?.auth?.data?.access_token;
     if (token) headers.Authorization = `Bearer ${token}`;
     return headers;
+  }
+
+  _fetchMedia(src, options = {}) {
+    if (typeof this._hass?.fetchWithAuth === "function") {
+      return this._hass.fetchWithAuth(src, options);
+    }
+    return fetch(src, {
+      ...options,
+      headers: { ...this._authHeaders(), ...options.headers },
+      credentials: "same-origin",
+    });
+  }
+
+  _thumbUrl(src, size = 480) {
+    if (!src) return "";
+    const url = new URL(src, window.location.origin);
+    url.searchParams.set("thumb", "1");
+    if (size === 1200) url.searchParams.set("size", "1200");
+    return url.pathname + url.search;
+  }
+
+  _detailImages() {
+    const images = (this._selectedRecipe?.images || []).map((img, idx) => ({
+      ...img, index: Number.isInteger(img.index) ? img.index : idx,
+    }));
+    const coverIndex = this._selectedRecipe?.cover_index ?? 0;
+    // Display the cover first without changing the indexes expected by the API.
+    return images.sort((a, b) => Number(b.index === coverIndex) - Number(a.index === coverIndex));
+  }
+
+  async _getMediaBlob(src) {
+    if (!src?.startsWith("/api/recipe_book/media/")) throw new Error("Nieprawidłowy adres zdjęcia.");
+    if (this._mediaCache.has(src)) {
+      const cached = this._mediaCache.get(src);
+      this._mediaCache.delete(src);
+      this._mediaCache.set(src, cached);
+      return cached;
+    }
+    if (this._mediaPending.has(src)) return this._mediaPending.get(src);
+    const session = this._mediaSession ?? (this._mediaSession = new AbortController());
+    const pending = (async () => {
+      const resp = await this._fetchMedia(src, { signal: session.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      if (session.signal.aborted) throw new Error("Anulowano pobieranie zdjęcia.");
+      const limit = 32 * 1024 * 1024;
+      if (blob.size <= limit) {
+        while (this._mediaCache.size && (this._mediaCache.size >= 160 || this._mediaCacheBytes + blob.size > limit)) {
+          const oldest = this._mediaCache.keys().next().value;
+          this._mediaCacheBytes -= this._mediaCache.get(oldest).size;
+          this._mediaCache.delete(oldest);
+        }
+        this._mediaCache.set(src, blob);
+        this._mediaCacheBytes += blob.size;
+      }
+      return blob;
+    })();
+    this._mediaPending.set(src, pending);
+    try { return await pending; }
+    finally {
+      if (this._mediaPending.get(src) === pending) this._mediaPending.delete(src);
+    }
   }
 
   _mergeCategories(incoming) {
@@ -102,13 +189,15 @@ class RecipeBookPanel extends HTMLElement {
 
     try {
       params.set("_ts", String(Date.now()));
-    const resp = await fetch(`/api/recipe_book/recipes?${params.toString()}`, {
+      const resp = await fetch(`/api/recipe_book/recipes?${params.toString()}`, {
         headers: this._authHeaders(),
         credentials: "same-origin",
+        cache: "no-store",
         signal: controller.signal,
       });
       if (!resp.ok) throw new Error((await resp.text()) || `Błąd HTTP ${resp.status}`);
       const data = await resp.json();
+      if (this._listAbort !== controller) return;
       this._recipes = Array.isArray(data.recipes) ? data.recipes : [];
       if (Array.isArray(data.categories) && data.categories.length) {
         this._mergeCategories(data.categories);
@@ -117,11 +206,14 @@ class RecipeBookPanel extends HTMLElement {
         if (r?.category) this._mergeCategories([r.category]);
       }
     } catch (err) {
-      if (err?.name === "AbortError") return;
+      if (err?.name === "AbortError" || this._listAbort !== controller) return;
       this._error = `Nie udało się pobrać przepisów: ${err.message || err}`;
     } finally {
-      this._loading = false;
-      this._render();
+      if (this._listAbort === controller) {
+        this._listAbort = null;
+        this._loading = false;
+        this._render();
+      }
     }
   }
 
@@ -301,7 +393,7 @@ class RecipeBookPanel extends HTMLElement {
 
   async _addCustomCategory() {
     const input = this.shadowRoot?.querySelector("#new-category-input");
-    const name = (input?.value ?? this._newCategory).trim();
+    const name = (input?.value ?? this._newCategory).trim().replace(/\s+/g, " ").slice(0, 60);
     if (!name) return;
 
     try {
@@ -311,16 +403,19 @@ class RecipeBookPanel extends HTMLElement {
         credentials: "same-origin",
         body: JSON.stringify({ category: name }),
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (Array.isArray(data.categories)) this._mergeCategories(data.categories);
-      } else {
-        this._mergeCategories([name]);
+      if (!resp.ok) throw new Error(`Błąd HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (!Array.isArray(data.categories) || !data.categories.includes(name)) {
+        throw new Error("Serwer nie potwierdził dodania kategorii.");
       }
-    } catch (_) {
-      this._mergeCategories([name]);
+      this._mergeCategories(data.categories);
+    } catch (err) {
+      this._submitError = `Nie udało się dodać kategorii: ${err.message || err}`;
+      this._render();
+      return;
     }
 
+    this._submitError = "";
     this._draftCategory = name;
     this._newCategory = "";
     this._render();
@@ -342,16 +437,17 @@ class RecipeBookPanel extends HTMLElement {
       throw new Error(msg);
     }
     const data = await resp.json();
-    if (data?.recipe) {
-      const updated = { ...data.recipe };
-      if (payload.category && updated.category !== payload.category) {
-        updated.category = payload.category;
-      }
-      this._mergeCategories([updated.category]);
+    const updated = data?.recipe;
+    if (!updated || updated.id !== recipeId) throw new Error("Serwer nie potwierdził zapisu przepisu.");
+    this._mergeCategories([updated.category]);
+    if (this._selectedRecipe?.id === recipeId) {
       this._selectedRecipe = updated;
-      this._noteDraft = updated.note || "";
-      this._recipes = this._recipes.map((r) => (r.id === updated.id ? updated : r));
-      this._render();
+      if ("note" in payload) this._noteDraft = updated.note || "";
+    }
+    this._recipes = this._recipes.map((r) => (r.id === updated.id ? updated : r));
+    this._render();
+    if ("category" in payload && updated.category !== payload.category.trim().replace(/\s+/g, " ").slice(0, 60)) {
+      throw new Error("Serwer nie zapisał wybranej kategorii. Sprawdź wersję integracji.");
     }
   }
 
@@ -373,14 +469,19 @@ class RecipeBookPanel extends HTMLElement {
   }
 
   async _changeRecipeCategory(category) {
-    if (!this._selectedRecipe || !category) return;
+    if (!this._selectedRecipe || !category || this._savingCategory) return;
+    this._savingCategory = true;
+    this._error = "";
+    this._render();
     try {
       await this._patchRecipe(this._selectedRecipe.id, { category });
       this._categoryPickerOpen = false;
       this._menuOpen = false;
-      this._render();
+      await this._fetchRecipes();
     } catch (err) {
       this._error = `Nie udało się zmienić kategorii: ${err.message || err}`;
+    } finally {
+      this._savingCategory = false;
       this._render();
     }
   }
@@ -439,8 +540,8 @@ class RecipeBookPanel extends HTMLElement {
     if (data?.recipe) {
       this._selectedRecipe = data.recipe;
       this._recipes = this._recipes.map((r) => (r.id === data.recipe.id ? data.recipe : r));
-      this._render();
       this._resetZoom();
+      this._render();
     }
   }
 
@@ -458,7 +559,8 @@ class RecipeBookPanel extends HTMLElement {
     const filename = `${safeTitle}_${index + 1}.${ext}`;
 
     try {
-      const resp = await fetch(imageUrl, { credentials: "same-origin" });
+      const resp = await this._fetchMedia(imageUrl);
+      if (!resp.ok) throw new Error(`Błąd HTTP ${resp.status}`);
       const blob = await resp.blob();
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -528,6 +630,7 @@ class RecipeBookPanel extends HTMLElement {
     }
     if (img) {
       img.style.transform = `translate3d(${this._zoomX}px, ${this._zoomY}px, 0) scale(${this._zoomScale})`;
+      if (this._zoomScale > 1) this._loadZoomOriginal(img);
     }
     if (badge) badge.textContent = `${Math.round(this._zoomScale * 100)}%`;
   }
@@ -536,26 +639,80 @@ class RecipeBookPanel extends HTMLElement {
     return Math.hypot(b.x - a.x, b.y - a.y);
   }
 
-  _bindImageAuthFallback() {
-    const imgs = Array.from(this.shadowRoot?.querySelectorAll("img") || []);
-    for (const img of imgs) {
-      if (img.dataset.authFallbackBound) continue;
-      img.dataset.authFallbackBound = "1";
-      img.addEventListener("error", async () => {
-        if (img.dataset.authRetried) return;
-        img.dataset.authRetried = "1";
-        const src = img.getAttribute("src") || "";
-        if (!src.startsWith("/api/recipe_book/media/")) return;
-        try {
-          const resp = await fetch(src, {
-            headers: this._authHeaders(),
-            credentials: "same-origin",
-          });
-          if (!resp.ok) return;
-          const blob = await resp.blob();
-          img.src = URL.createObjectURL(blob);
-        } catch (_) {}
-      });
+  _clearMedia() {
+    this._mediaObserver?.disconnect();
+    this._mediaObserver = null;
+    this._mediaAbort?.abort();
+    this._mediaAbort = null;
+    for (const url of this._mediaUrls) URL.revokeObjectURL(url);
+    this._mediaUrls.clear();
+  }
+
+  _showMediaBlob(img, blob) {
+    const previous = img.dataset.blobUrl;
+    const url = URL.createObjectURL(blob);
+    this._mediaUrls.add(url);
+    img.dataset.blobUrl = url;
+    img.src = url;
+    if (previous) {
+      URL.revokeObjectURL(previous);
+      this._mediaUrls.delete(previous);
+    }
+  }
+
+  async _loadZoomOriginal(img) {
+    const src = img.dataset.originalSrc;
+    const controller = this._mediaAbort;
+    if (!src || !controller || img.dataset.fullRequested) return;
+    img.dataset.fullRequested = "1";
+    try {
+      const blob = await this._getMediaBlob(src);
+      if (controller.signal.aborted || !img.isConnected) return;
+      // Do not let a slower thumbnail response overwrite the original.
+      img.dataset.fullLoaded = "1";
+      this._showMediaBlob(img, blob);
+    } catch (_) {
+      if (!controller.signal.aborted && img.isConnected) {
+        delete img.dataset.fullRequested;
+        // Keep the preview visible if downloading the original fails.
+      }
+    }
+  }
+
+  _bindMediaImages() {
+    const controller = new AbortController();
+    this._mediaAbort = controller;
+    const load = async (img) => {
+      if (controller.signal.aborted || !img.isConnected) return;
+      const src = img.dataset.mediaSrc;
+      if (!src?.startsWith("/api/recipe_book/media/")) return;
+      try {
+        // Show the already loaded card thumbnail while the 1200px preview arrives.
+        if (img.dataset.originalSrc) {
+          const cached = this._mediaCache.get(this._thumbUrl(img.dataset.originalSrc));
+          if (cached) this._showMediaBlob(img, cached);
+        }
+        const blob = await this._getMediaBlob(src);
+        if (controller.signal.aborted || !img.isConnected || img.dataset.fullLoaded) return;
+        this._showMediaBlob(img, blob);
+      } catch (err) {
+        if (!controller.signal.aborted && img.isConnected && !img.dataset.blobUrl) {
+          img.alt = `${img.alt} (nie udało się pobrać zdjęcia)`;
+        }
+      }
+    };
+    if (typeof IntersectionObserver !== "undefined") {
+      this._mediaObserver = new IntersectionObserver((entries, observer) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          observer.unobserve(entry.target);
+          load(entry.target);
+        }
+      }, { rootMargin: "300px" });
+    }
+    for (const img of this.shadowRoot.querySelectorAll("img[data-media-src]")) {
+      if (img.dataset.lazy === "1" && this._mediaObserver) this._mediaObserver.observe(img);
+      else load(img);
     }
   }
 
@@ -690,9 +847,11 @@ class RecipeBookPanel extends HTMLElement {
   }
 
   _render() {
+    this._clearMedia();
     const categoriesForFilter = ["Wszystkie", ...this._categories];
-    const detailImages = this._selectedRecipe?.images || [];
-    const activeImg = detailImages[this._detailImageIndex] || detailImages[0] || null;
+    const detailImages = this._detailImages();
+    const activeImg = detailImages.find((img) => img.index === this._detailImageIndex) || detailImages[0] || null;
+    const activeImageUrl = activeImg?.url || this._selectedRecipe?.image_url || "";
     const hasNote = Boolean((this._selectedRecipe?.note || "").trim());
 
     this.shadowRoot.innerHTML = `
@@ -701,6 +860,7 @@ class RecipeBookPanel extends HTMLElement {
         .wrap { max-width: 1280px; margin: 0 auto; padding: 10px; }
         .header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
         h1 { margin: 0; font-size: 1.35rem; font-weight: 600; }
+        .version { font-size: 0.7rem; font-weight: 400; color: var(--secondary-text-color); margin-left: 6px; }
         .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 0 12px; border: none; border-radius: 10px; font-size: 0.9rem; font-weight: 500; cursor: pointer; background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); }
         .btn:disabled { opacity: 0.6; cursor: not-allowed; }
         .btn-sm { min-height: 34px; padding: 0 10px; font-size: 0.82rem; border-radius: 8px; }
@@ -764,7 +924,7 @@ class RecipeBookPanel extends HTMLElement {
 
       <div class="wrap">
         <div class="header">
-          <h1>Moje przepisy</h1>
+          <h1>Moje przepisy <small class="version" title="Wersja panelu ${PANEL_REVISION}">v1.7.1</small></h1>
           <button class="btn" id="btn-add" type="button">+ Dodaj</button>
         </div>
 
@@ -786,7 +946,7 @@ class RecipeBookPanel extends HTMLElement {
                     const rHasNote = Boolean((r.note || "").trim());
                     return `
                       <article class="card" data-id="${this._escapeHtml(r.id)}">
-                        <img src="${this._escapeHtml(r.image_url)}${r.image_url.includes("?") ? "&" : "?"}thumb=1" alt="${this._escapeHtml(r.title)}" loading="lazy" decoding="async" fetchpriority="low" />
+                        <img data-media-src="${this._escapeHtml(this._thumbUrl(r.image_url))}" data-lazy="1" alt="${this._escapeHtml(r.title)}" decoding="async" />
                         <div class="card-body">
                           <div>
                             <div class="card-title">${this._escapeHtml(r.title)}</div>
@@ -883,9 +1043,10 @@ class RecipeBookPanel extends HTMLElement {
                   <button type="button" class="gear-item" id="menu-change-category">Zmień kategorię (${this._escapeHtml(this._selectedRecipe.category || "Inne")})</button>
                   ${this._categoryPickerOpen ? `
                     <div class="gear-cat-box">
-                      <select id="detail-category">
+                      <select id="detail-category" ${this._savingCategory ? "disabled" : ""}>
                         ${this._categories.map((cat) => `<option value="${this._escapeHtml(cat)}" ${cat === this._selectedRecipe.category ? "selected" : ""}>${this._escapeHtml(cat)}</option>`).join("")}
                       </select>
+                      ${this._savingCategory ? `<div class="status">Zapisywanie...</div>` : ""}
                     </div>
                   ` : ""}
                   <button type="button" class="gear-item danger" id="menu-delete">Usuń przepis</button>
@@ -895,8 +1056,9 @@ class RecipeBookPanel extends HTMLElement {
               <input id="detail-input-replace" class="hidden-input" type="file" accept="image/*" />
             </div>
 
+            ${this._error ? `<div class="error">${this._escapeHtml(this._error)}</div>` : ""}
             <div class="zoom-stage" id="zoom-stage">
-              <img class="zoom-img" id="zoom-img" src="${this._escapeHtml(activeImg?.url || this._selectedRecipe.image_url)}" alt="${this._escapeHtml(this._selectedRecipe.title)}" decoding="async" fetchpriority="high" />
+              <img class="zoom-img" id="zoom-img" data-media-src="${this._escapeHtml(this._thumbUrl(activeImageUrl, 1200))}" data-original-src="${this._escapeHtml(activeImageUrl)}" alt="${this._escapeHtml(this._selectedRecipe.title)}" decoding="async" />
               <div class="zoom-overlay">
                 <span class="zoom-badge" id="zoom-badge">100%</span>
                 <div class="zoom-controls">
@@ -910,9 +1072,9 @@ class RecipeBookPanel extends HTMLElement {
             ${detailImages.length > 1 ? `
               <div class="thumbs">
                 ${detailImages.map((img, idx) => `
-                  <div class="thumb ${idx === this._detailImageIndex ? "active" : ""}" data-idx="${idx}">
+                  <div class="thumb ${img.index === this._detailImageIndex ? "active" : ""}" data-idx="${img.index}">
                     ${img.is_cover ? `<span class="cover-badge">Główne</span>` : ""}
-                    <img src="${this._escapeHtml(img.url)}" alt="Miniatura ${idx + 1}" />
+                    <img data-media-src="${this._escapeHtml(this._thumbUrl(img.url))}" data-lazy="1" alt="Miniatura ${idx + 1}" />
                   </div>
                 `).join("")}
               </div>
@@ -933,7 +1095,7 @@ class RecipeBookPanel extends HTMLElement {
     `;
     this._bindEvents();
     this._bindZoomEvents();
-    this._bindImageAuthFallback();
+    this._bindMediaImages();
     this._applyZoomTransform();
   }
 
@@ -959,8 +1121,8 @@ class RecipeBookPanel extends HTMLElement {
       this._noteOpen = openNote;
       this._menuOpen = false;
       this._categoryPickerOpen = false;
-      this._render();
       this._resetZoom();
+      this._render();
     };
 
     root.querySelectorAll(".card").forEach((card) => {
@@ -1031,8 +1193,8 @@ class RecipeBookPanel extends HTMLElement {
 
     root.querySelector("#menu-set-cover")?.addEventListener("click", () => this._setCover(this._detailImageIndex));
     root.querySelector("#menu-download")?.addEventListener("click", () => {
-      const detailImages = this._selectedRecipe?.images || [];
-      const activeImg = detailImages[this._detailImageIndex] || detailImages[0] || null;
+      const detailImages = this._detailImages();
+      const activeImg = detailImages.find((img) => img.index === this._detailImageIndex) || detailImages[0] || null;
       this._downloadCurrentImage(this._selectedRecipe, activeImg?.url || this._selectedRecipe?.image_url, this._detailImageIndex);
     });
     root.querySelector("#menu-change-category")?.addEventListener("click", () => {
@@ -1048,8 +1210,8 @@ class RecipeBookPanel extends HTMLElement {
     root.querySelectorAll(".thumb").forEach((thumb) => {
       thumb.addEventListener("click", () => {
         this._detailImageIndex = Number(thumb.getAttribute("data-idx") || 0);
-        this._render();
         this._resetZoom();
+        this._render();
       });
     });
 
@@ -1059,6 +1221,6 @@ class RecipeBookPanel extends HTMLElement {
   }
 }
 
-if (!customElements.get("recipe-book-panel")) {
-  customElements.define("recipe-book-panel", RecipeBookPanel);
+if (!customElements.get(PANEL_NAME)) {
+  customElements.define(PANEL_NAME, RecipeBookPanel);
 }
